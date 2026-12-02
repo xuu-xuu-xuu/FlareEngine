@@ -2,6 +2,10 @@
 
 本页带你从 Flare 源码仓库编译出 Release 版 `FlareEditor.exe` 并打开启动器。编译完成后，下次就可以直接双击生成的 `FlareEditor.exe` 使用，无需反复敲命令。
 
+::: tip 只想直接做游戏、不想配置编译环境？
+可以直接前往 [GitHub Releases](https://github.com/xuu-xuu-xuu/FlareEngine/releases) 下载原生 Windows 安装程序（`FlareEngine-Setup-v0.2.0-x64.exe`，双击向导自动完成安装并带标准卸载入口）或免安装便携版（`FlareEngine-Portable-v0.2.0-x64.zip`），无需安装 Visual Studio 即可直接使用编辑器。
+:::
+
 ## 准备开发环境
 
 请先在 Windows x64 电脑上装好以下两套工具：
@@ -50,6 +54,10 @@ dotnet build .\Source\FunctionLayer\Scripting\Bootstrap\Bootstrap.csproj -c Rele
 
 # 切换英文界面，或在异常退出后以安全模式启动
 .\Scripts\Start-Editor.ps1 -Language en-US -SafeMode
+
+# （可选）在源码仓库本地打包出独立便携版与 Windows 安装程序 + SHA256SUMS.txt
+.\Scripts\Build-EditorPackage.ps1 -Configuration Release -OutputDirectory .\out\deliveries -Name FlareEngine
+.\Scripts\Build-EditorInstaller.ps1 -Configuration Release -PackageDirectory .\out\deliveries\FlareEngine -OutputDirectory .\out\deliveries -IncludePortableZip
 ```
 :::
 

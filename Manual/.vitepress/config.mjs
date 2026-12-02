@@ -37,7 +37,7 @@ export default defineConfig({
             { text: '核心：行为、实体、场景与特性', link: '/user/api/core' },
             { text: '输入、相机、时间、数学与异步', link: '/user/api/input-math' },
             { text: '物理、射线、碰撞与角色控制', link: '/user/api/physics' },
-            { text: '音频、粒子、导航、UI 与事件', link: '/user/api/systems' }
+            { text: '音频、粒子、导航、UI、昼夜与画质/光追', link: '/user/api/systems' }
           ] },
           { text: '材质、布光与画质', items: [
             { text: '自定义 Shader 与 ASE 连线图', link: '/user/custom-shader' },
@@ -70,7 +70,7 @@ export default defineConfig({
         { text: '光照着色、材质接口与多 Pass / ASE Shader', link: '/render/materials' },
         { text: '阴影、分簇灯光与环境遮蔽', link: '/render/shadows' },
         { text: '环境光照、大气与反射', link: '/render/environment' },
-        { text: 'DXR 1.1 混合硬件光线追踪与 SVGF 降噪', link: '/render/ray-tracing' },
+        { text: 'DXR 1.1 混合硬件光线追踪与纯 HLSL 神经重建', link: '/render/ray-tracing' },
         { text: '后处理、抗锯齿与调色', link: '/render/post' },
         { text: '可见性、Hi-Z 与间接绘制', link: '/render/visibility' },
         { text: 'Mesh Shader 双轨管线与渲染优化', link: '/render/mesh-shader' },
@@ -127,7 +127,7 @@ export default defineConfig({
       ] },
       { text: '构建与分发', collapsed: true, items: [
         { text: '构建工具、预览与导出', link: '/tools/delivery' },
-        { text: '构建环境、资源复制与包内启动', link: '/tools/package' },
+        { text: '构建环境、便携包与原生安装器', link: '/tools/package' },
         { text: '固定步连续抓帧与 MP4 编码', link: '/tools/frame-capture' }
       ] }
     ],

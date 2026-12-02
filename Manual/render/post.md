@@ -1,11 +1,13 @@
 # 后处理、抗锯齿与调色
 
-这篇文档说明线性 HDR 场景渲染完成后，画面如何经过时间抗锯齿（TAA）、自动曝光直方图、泛光（Bloom）、色调映射与 3D LUT 调色、FXAA 与 UI 叠加，最终写入可显示的 LDR 交换链缓冲。
+这篇文档说明线性 HDR 场景渲染完成后，画面如何经过时间抗锯齿（TAA）、自动曝光直方图、泛光（Bloom）、光学色差/电影暗角/色调映射与 3D LUT 调色、FXAA、深度散景景深（DOF）、35mm 胶片颗粒与 UI 叠加，最终写入可显示的 LDR 交换链缓冲（并支持 `4× SSAA` 超采样抗锯齿）。
 
 ## 后处理一帧数据流
 
 ```text
 线性 HDR SceneColor (RGBA16F) + SceneDepth (D32)
+   │
+   ├─ [可选] 4× SSAA (render.supersample4x)：2×2 超采样内部渲染目标，输出前下采样锐化抗锯齿
    │
    ├─ [可选] D3D12Taa：Halton 8 相位抖动 → RecordVelocity() → Resolve()（历史邻域夹取）
    │
@@ -13,9 +15,9 @@
    │
    ├─ [可选] Bloom（半分辨率）：BloomExtract → BloomHorizontal → BloomVertical
    │
-   ├─ ToneMap（Reinhard 或 SE_TONEMAP_ACES + 自动曝光 + 33³ 3D LUT / Lift-Gamma-Gain）──▶ LDR
+   ├─ ToneMap（镜头边缘色差 + Reinhard / SE_TONEMAP_ACES + 自动曝光 + 线性暗角 + 33³ 3D LUT）──▶ LDR
    │
-   ├─ [可选] FXAA ──▶ UI Overlay ──▶ Output (呈现到交换链 / 读回)
+   ├─ FXAA + [可选] 20-Tap Vogel 散景景深 (t1 深度) + 35mm 卤化银胶片颗粒 ──▶ UI Overlay ──▶ Output
 ```
 
 ## HDR 输出、泛光与自动曝光
@@ -80,6 +82,17 @@ Vec3 ApplyLiftGammaGain(Vec3 linear, const ColorGradingSettings& settings)
 
 - **33³ LUT 布局**：GPU 将 3D LUT 打包为 `1089 × 33` 的 2D Strip（支持 `Rgba8` 或 `Rgba16Float`），供 `ToneMap`（`t3`，布局 `27`）或直接输出通道（`t2`，布局 `OutputLutLayoutVersion = 29`）采样。
 - **`.selut` 热重载**：[`ColorLutFile`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/FunctionLayer/Rendering/ColorLutFile.h#L25) 按轮询间隔（默认 `0.20 s`）仅检查文件时间戳与字节数，变化时才重载并递增 `revision` 触发 GPU 上传；若磁盘文件被误删或写坏，保留上次有效 LUT 避免画面闪回未调色状态。
+
+## 电影级镜头后处理（景深 / 色差 / 暗角 / 胶片颗粒）与 4× SSAA
+
+`v0.2.0` 在不新增全屏 Render Target 带宽开销的前提下，将四项电影级光学效果合并进现有 `ToneMap.hlsl` 与 `Fxaa.hlsl` 通道，并支持 `render.supersample4x`（默认开启的 4× 空间超采样）：
+
+| 效果与场景设置键 | 执行阶段 | 实现机制与边界 |
+| --- | --- | --- |
+| **镜头边缘色差** (`render.chromaticAberration`) | `ToneMap.hlsl` | 按画面中心到四角的 `r²` 径向偏移分别微调 R/B 通道（中心零位移保锐），并按局部亮度上限钳制防暗剪影彩边溢出 |
+| **电影暗角** (`render.vignette`) | `ToneMap.hlsl` | 在 HDR 线性空间执行平滑边缘压暗，先于色调映射以保持高光柔和滚落 |
+| **20-Tap Vogel 散景景深** (`render.dofBlur` / `dofFocusDistance` / `dofFocusRange`) | `Fxaa.hlsl` | 开启时将场景深度绑定至 `t1`，基于薄透镜弥散圆（CoC）与线性空间 20-tap 黄金角螺旋核实现散景虚化，内置前景保护权重防止清晰物体边缘渗入虚化背景；支持 C# 运行时调用 `EngineSession.SetDepthOfField(...)` 热覆盖 |
+| **35mm 胶片颗粒** (`render.filmGrain`) | `Fxaa.hlsl` | 分辨率/SSAA 自适应双层乳剂团块噪声与轻微三层感光色偏，中间调响应最强、暗部与极亮部自然衰减，在 4× SSAA 下采样后仍保留清晰质感 |
 
 ::: tip 排障与调色建议
 - **开启 TAA 后有闪烁或重影**：确认 `DepthNormals` 预通道完整、相机与动态物体正确传入了上一帧矩阵，且 `taaDepthThreshold` / `taaVelocityThreshold` 未被调得过大。

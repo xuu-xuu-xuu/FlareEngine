@@ -30,8 +30,9 @@ PbrRenderMaterial + layerTextures[6]             ▼
 - **PBR 完整路径**：[`Resources/Shaders/Pbr.hlsl`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Resources/Shaders/Pbr.hlsl#L103) 的 `PSMain()` 根据宏开关组合以下管线特性：
   - `SE_VERTEX_COMPRESSED` / `SE_SKINNED` / `SE_INSTANCED`：八面体法线解压、骨骼调色板蒙皮（`t8`）、实例化数据拉取（`t7`）。
   - `SE_NORMAL_BC5`：BC5 法线贴图只采样 RG 并解析重建 `Z = sqrt(saturate(1 - x² - y²))`。
+  - `render.anisotropicFiltering`（`PipelineDescription::anisotropicSampling`）：为前向材质启用 16× 各向异性贴图过滤与 RGBA8 自动 Mipmap 链，显著改善斜视地面与远景贴图清晰度。
   - `SE_MATERIAL_SURFACE`（布局 38，`b4`）：统一处理 `Opaque` / `Mask`（Alpha 裁切）/ `Blend`（半透明）及双面逻辑法线翻转（`logicalFront`）。
-  - `SE_SHADING_EXTENSIONS`（布局 40，`b5` / `b6` / `t13..t24`）：启用 Kulla–Conty 多散射能量补偿、清漆（ClearCoat）、绒光（Sheen）、各向异性（Anisotropy）、预积分次表面散射（Subsurface）与矩形面光（Area Light）。
+  - `SE_SHADING_EXTENSIONS`（布局 40，`b5` / `b6` / `t13..t24` 及 `t28..t31`）：启用 Kulla–Conty 多散射能量补偿、清漆（ClearCoat）、绒光（Sheen）、各向异性（Anisotropy）、预积分次表面散射（Subsurface）、电介质镜面率/烘焙 AO 控制、矩形面光（Area Light），以及自定义表面着色器的额外 4 槽贴图与屏幕深度/颜色采样。
 
 ## 环境与材质绑定准备
 
@@ -73,6 +74,7 @@ struct alignas(16) ShadingMaterialConstants       // register(b6), 96 字节
 | `t19..t21` | `coatWeight/Roughness/NormalMap` | 清漆权重（R）、粗糙度（G）、独立清漆法线（RGB） |
 | `t22..t23` | `sheenColorMap` / `sheenRoughnessMap` | 绒光颜色（**sRGB**）与绒光粗糙度（**读取 Alpha 通道**） |
 | `t24` | `anisotropyMap` | 各向异性切线方向（RG 编码 `[-1, 1]`）与强度（B） |
+| `t28..t31` | `userTex0Map..userTex3Map` | 自定义表面着色器 `Properties` 声明的最多 4 张额外 2D 贴图槽（支持 `White / Black / Gray / Bump` 缺省回退） |
 
 ### 矩形面光的双精度积分路径
 
@@ -137,9 +139,9 @@ SurfaceShaderMetadata
 ```
 
 1. **零额外根签名槽位复用与全阶段采样**：原有逐 Draw `MaterialSurfaceConstants`（`register(b4)`，32B）已按 D3D12 CBV 硬件要求分配 256B 对齐切片；布局 `43` 直接复用剩余字节扩展为 176B 的 `UserMaterialSurfaceConstants`（追加 `flareTime` 与 `flareUserParams[8]` 共 32 个标量槽位），并将 `b4`、材质基础贴图 `t0..t2` 及各向异性采样器 `s0` 的可见性统一扩为 `D3D12_SHADER_VISIBILITY_ALL`，使 `vert()`（`VSMain` 顶点位移高度图 `tex2Dlod`）与 `surf()`（`PSMain`）均可直接读取材质参数与贴图。
-2. **Unity ShaderLab 风格多 Pass 解析与词法桥接**：
-   - [`ParseSurfaceShaderSource()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/2318549/Source/ResourceLayer/Assets/SurfaceShader.cpp#L1283) 解析 `Shader "Name" { Properties { ... } SubShader { [HLSLINCLUDE ... ENDHLSL] Pass { Name / Shading / Blend / Cull / ZWrite / ZTest / HLSLPROGRAM ... ENDHLSL } } }`（单着色器最多 `MaxSurfaceShaderPasses = 8`，保留显式 `Shading` 不被 `#pragma surface` 覆盖，并 100% 向后兼容旧版 `// @FlareShader` 指令与 `CGPROGRAM` / `struct Input` 粘贴代码）。
-   - [`UserSurfaceContract.hlsli`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/2318549/Resources/Shaders/UserSurfaceContract.hlsli#L92) 提供 `FlareSurfInput`（含 `uv`、`worldPos`、`localPos`、`objectPos`、`viewDir`、`lightDir`、`lightColor`、`screenUV`、`facing` 等）/ `FlareSurfOutput` / `FlareVertexData`、`_Time` / `_SinTime` / `_CosTime` / `unity_DeltaTime`，以及通过宏桥接避开 HLSL 内置重载冲突的 `tex2D(_MainTex / _BumpMap / _MetallicGlossMap, uv)`、`tex2Dlod` 与 `UnpackNormal`。
+2. **Unity ShaderLab 风格多 Pass 解析、植被/水体扩展与词法桥接**：
+   - [`ParseSurfaceShaderSource()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/2318549/Source/ResourceLayer/Assets/SurfaceShader.cpp#L1283) 解析 `Shader "Name" { Properties { ... } SubShader { [HLSLINCLUDE ... ENDHLSL] Pass { Name / Shading / Blend / Cull / ZWrite / ZTest / HLSLPROGRAM ... ENDHLSL } } }`（单着色器最多 `MaxSurfaceShaderPasses = 8`，`Shading` 支持 `Lit` / `Unlit` / `Toon` / **`Foliage`** 植被背光透射模型；`Properties` 支持最多 `MaxSurfaceShaderTextureSlots = 4` 个自定义 `2D` 贴图槽映射到 `t28..t31` 并在材质面板自动生成资产拖拽槽；100% 兼容旧版 `// @FlareShader` 指令与 `CGPROGRAM` / `struct Input` 粘贴代码）。
+   - [`UserSurfaceContract.hlsli`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/bcebbf3/Resources/Shaders/UserSurfaceContract.hlsli) 提供 `FlareSurfInput` / `FlareSurfOutput`（含 `Occlusion`、`Specular` 电介质镜面率与 `Translucency` 叶片透射强度）/ `FlareVertexData`、`_Time` / `_SinTime` / `_CosTime` / `unity_DeltaTime`、`tex2D` / `tex2Dlod` / `tex2Dgrad`、`UnpackNormal`，以及面向水体与半透明折射的屏幕缓冲辅助函数：`FlareSampleSceneDepth()`、`FlareLinearEyeDepth()`、`FlareWaterDepth()`、`FlareSampleSceneColor()` 与 24 步透明表面屏幕空间反射 `FlareTraceScreenReflection()`（覆盖至 `960 m` 并带边界平滑衰减）。
    - [`BuildSurfaceShaderUserInclude()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/2318549/Source/ResourceLayer/Assets/SurfaceShader.cpp#L1617) 为每个 Pass 生成带 `#line` 原始文件行号映射的 `FlareUserSurfaceBody.hlsli`：对 `Input`、`SurfaceOutput`、`VertexInput`、`fixed*` 使用作用域内宏桥接，而对 `Properties` 参数名采用词法级独立标识符替换 [`ExpandUserParamReferences()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/2318549/Source/ResourceLayer/Assets/SurfaceShader.cpp#L1486)（跳过注释、字符串与 `.` 成员访问，确保用户声明同名属性时写 `o.Metallic = Metallic;` 不会破坏结构体字段且 1:1 保留行号）。
 3. **多 Pass D3D12 管线状态扩展**：
    - **发光叠加与隔墙透视**：`rhi::BlendMode::Additive`（`SrcAlpha + One`）与 `rhi::DepthMode::ReadOnlyGreater`（`D3D12_COMPARISON_FUNC_GREATER` 配合只读 `transparentDsv` 实现角色隔墙 X-Ray 轮廓）；`ValidMaterialSurfacePipeline()` 仅对 `UserSurfaceMaterialLayoutVersion` 开放上述扩展组合，不破坏既有内建材质校验契约。

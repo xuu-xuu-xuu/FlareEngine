@@ -1,4 +1,4 @@
-# 构建环境、便携编辑器包与包内启动
+# 构建环境、便携包与原生安装器
 
 Flare 把“开发者在源码仓库里编译”和“用户拿着解压即用的便携编辑器包做项目与导出”两条路径统一到了同一组脚本和契约之下：便携包内完整携带 `FlareEditor.exe`、离线工具、自包含玩家运行时、带 XML 注释文档的托管 SDK 与预编译模板脚本，且通过 `editor-package.json` 全量 SHA-256 清单与 MSBuild 目录配置隔离防串扰。
 
@@ -72,11 +72,21 @@ FlareEditor-<Name>/
 | 脚本 | 源码位置 | 职责与关键实现 |
 | --- | --- | --- |
 | `Import-MsvcEnvironment.ps1` | [`Import-MsvcEnvironment.ps1#L3`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Scripts/Import-MsvcEnvironment.ps1#L3) | 通过 `vswhere.exe` 定位 VS 2022 并运行 `VsDevCmd.bat -arch=amd64`，以 UTF-16 Base64 传回全部环境变量，避免控制台代码页破坏中文路径或含等号/换行的变量值 |
-| `Copy-RendererResources.ps1` | [`Copy-RendererResources.ps1#L1`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Scripts/Copy-RendererResources.ps1#L1) | 校验并复制着色器源码/预编译 `.sebin`、`checker.png`、BRDF/LTC/Sheen/Skin 查表纹理与默认环境贴图 `soft.seenv` |
+| `Copy-RendererResources.ps1` | [`Copy-RendererResources.ps1#L1`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/a71c1cb/Scripts/Copy-RendererResources.ps1#L1) | 校验并复制着色器源码/预编译 `.sebin`、`checker.png`、BRDF/LTC/Sheen/Skin 查表纹理、`rt-reconstruction.senn` 光追神经重建权重与默认环境贴图 `soft.seenv` |
+| `Build-EditorInstaller.ps1` | [`Build-EditorInstaller.ps1#L1`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/0b4f2a3/Scripts/Build-EditorInstaller.ps1#L1) | 将便携编辑器包与原生 `FlareInstaller.exe` 封包为单文件 Windows 安装程序（可选同步生成便携 ZIP 与 `SHA256SUMS.txt`），并执行静默安装、启动冒烟与静默卸载全链路自检 |
 | `Generate-FlareBranding.ps1` | [`Generate-FlareBranding.ps1#L1`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Scripts/Generate-FlareBranding.ps1#L1) | 从 `Resources/Branding/FlareMark.png` 生成包含 16..256 九种尺寸的 Windows 多帧 `.ico` 图标资源 |
 | `Start-Editor.ps1` | [`Start-Editor.ps1#L1`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Scripts/Start-Editor.ps1#L1) | 源码工作区按 `-Configuration Debug|Release` 启动 `FlareEditor.exe`，转交 `-Project`、`-Language`、`-SafeMode`；便携包根目录有同参数独立版本 |
 | `Export-Package.ps1` | [`Export-Package.ps1#L1`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Scripts/Export-Package.ps1#L1) | 兼容旧入口，直接透传参数到 [`Export-Game.ps1`](delivery.md) |
 | `Start-ExportedGame.ps1` | [`Start-ExportedGame.ps1#L1`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Scripts/Start-ExportedGame.ps1#L1) | 复制到游戏包内作为 `Start-Game.ps1`，读取 `launch.json` 校验路径不越界后调用 `FlareEngine.Bootstrap.exe`，支持 `-Headless / -Hidden / -Resolution / -FixedStep / -Capture / -CaptureSequence / -Profile` |
+
+## 原生 Windows 安装向导（`FlareInstaller`）与 GitHub Release 发布
+
+在便携包的基础上，仓库自 `v0.1.0` 起内置零第三方依赖的原生 C++20 / Win32 安装向导 [`Source/ToolLayer/Tools/FlareInstaller.cpp`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/0b4f2a3/Source/ToolLayer/Tools/FlareInstaller.cpp) 与自动化发行脚本：
+
+1. **单文件封装与完整性校验**：`Scripts/Build-EditorInstaller.ps1` 将整个 `FlareEngine/` 便携包压缩并附加 SHA-256 校验尾块写入 `FlareInstaller.exe` 尾部，生成单文件 `FlareEngine-Setup-v<Version>-x64.exe`；用户双击安装前会自动执行完整 SHA-256 校验，防止损坏包写入。
+2. **标准 Windows 体验与安全卸载**：图形向导提供安装路径选择、所需磁盘空间计算、桌面/开始菜单快捷方式勾选、Windows「应用和功能」卸载注册（`Uninstall.exe` + `uninstall.dat`），卸载时仅清理登记引擎文件并明确保留用户个人项目，且在检测到 `FlareEditor.exe` 运行时阻止覆盖。
+3. **打包期端到端静默自测**：`Build-EditorInstaller.ps1` 在交付前自动把安装程序静默装到临时目录（`--silent --no-registry`），校验 `editor-package.json`、运行 `FlareEditor.exe --smoke-launcher 300 --no-ui-errors`，再验证 `Uninstall.exe --uninstall --silent --no-registry` 干净卸载，通过后才输出 `FlareEngine-Setup-v<Version>-x64.exe`、`FlareEngine-Portable-v<Version>-x64.zip` 与 `SHA256SUMS.txt`。
+4. **GitHub Actions 自动发布**：推送 `v*` 标签至 GitHub 会自动触发 [`.github/workflows/release.yml`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/a71c1cb/.github/workflows/release.yml)，在 `windows-2022` 云端以 `FLARE_BUILD_DEVELOPMENT_TOOLS=OFF` 完成干净编译、打包、自测并创建或原地更新对应 GitHub Release 附件与发布说明。
 
 ::: tip 为什么 `Start-ExportedGame.ps1` 调用可执行文件前要把 `$ErrorActionPreference` 切为 `Continue`
 Windows PowerShell 5.1 在 `$ErrorActionPreference = 'Stop'` 下，会把被重定向的原生 `stderr` 诊断行（例如着色器或图形设备提示）误判成终止异常。[`Start-ExportedGame.ps1#L32`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Scripts/Start-ExportedGame.ps1#L32) 在拉起 `FlareEngine.Bootstrap.exe` 前放宽该策略，并严格以 `$LASTEXITCODE` 作为最终成败依据。

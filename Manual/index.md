@@ -40,9 +40,9 @@ Flare Engine 严格遵循自底向上的**五层单向依赖架构**（高层可
 
 ### 渲染与光照
 
-- [灯光组件](runtime/light.md) · [前向管线与帧图](render/pipeline.md) · [光照着色、材质接口与多 Pass / ASE Shader](render/materials.md)
-- [阴影、分簇灯光与环境遮蔽](render/shadows.md)（PSSM、三次 B 样条 PCF、16-Tap Vogel PCSS 与 12-Tap 局部光阴影）
-- [环境光照、大气与反射](render/environment.md) · [DXR 1.1 混合硬件光线追踪与 SVGF 降噪](render/ray-tracing.md) · [后处理、抗锯齿与调色](render/post.md)
+- [灯光组件](runtime/light.md) · [前向管线与帧图](render/pipeline.md) · [光照着色、材质接口与多 Pass / ASE Shader](render/materials.md)（含 16× 各向异性过滤、植被透射、水体透明 SSR 与自定义贴图槽）
+- [阴影、分簇灯光与环境遮蔽](render/shadows.md)（最多 4 级可调 λ PSSM、三次 B 样条 PCF、16-Tap Vogel PCSS 与 12-Tap 局部光阴影）
+- [环境光照、大气与反射](render/environment.md)（IBL/SH、程序化天空与体积云、`.sky.hlsl`、SSGI/SSR 与高度湍流体积雾） · [DXR 1.1 混合硬件光线追踪与纯 HLSL 神经重建](render/ray-tracing.md)（`SENN2` 双阶段片上神经核） · [后处理、抗锯齿与调色](render/post.md)（20-Tap 景深散景、镜头色差、暗角、35mm 胶片颗粒与 4× SSAA）
 - [可见性、Hi-Z 与间接绘制](render/visibility.md) · [Mesh Shader 双轨管线与渲染优化](render/mesh-shader.md) · [确定性粒子模拟与 GPU 绘制](render/particles.md)
 - [LOD、HLOD 与代理几何](render/detail.md) · [D3D12 设备、命令与 GPU 资源寿命](render/device.md) · [交换链、绘制与读回](render/presentation.md)
 
@@ -74,12 +74,12 @@ Flare Engine 严格遵循自底向上的**五层单向依赖架构**（高层可
 ### 平台与分发
 
 - [从窗口消息到一帧画面](platform/frame.md) · [输入、手柄、动作映射与窗口适配](platform/input.md) · [基础服务、任务与诊断](platform/services.md)
-- [构建工具、预览与导出](tools/delivery.md) · [构建环境、资源复制与包内启动](tools/package.md) · [固定步连续抓帧与 MP4 编码](tools/frame-capture.md)
+- [构建工具、预览与导出](tools/delivery.md) · [构建环境、便携包与原生安装器](tools/package.md)（含 `FlareInstaller` 与 GitHub Release 流水线） · [固定步连续抓帧与 MP4 编码](tools/frame-capture.md)
 
 ---
 
 ::: info 文档源码基线与本地预览
-本版开发者文档与使用者文档对照仓库主线源码基线（含 commit [**`2318549`**](https://github.com/xuu-xuu-xuu/FlareEngine/tree/2318549) 的 Unity 风格多 Pass 表面着色器与 138 节点 ASE 可视化连线系统）核对实现、行号与界面交互。
+本版开发者文档与使用者文档对照仓库 **`v0.2.0`** 主线源码基线（含 commit [**`a71c1cb`**](https://github.com/xuu-xuu-xuu/FlareEngine/tree/a71c1cb) 的纯 SM 6.5 HLSL 双阶段神经光追重建 `SENN2` 与 `Tools/NeuralRt/` 开源训练管线、[**`bcebbf3`**](https://github.com/xuu-xuu-xuu/FlareEngine/tree/bcebbf3) 的电影级后处理 / 4 级 PSSM / 程序化天空体积云 / 水体植被着色器、[**`0b4f2a3`**](https://github.com/xuu-xuu-xuu/FlareEngine/tree/0b4f2a3) 的原生 Windows 安装器 `FlareInstaller`，以及 [**`2318549`**](https://github.com/xuu-xuu-xuu/FlareEngine/tree/2318549) 的多 Pass 表面着色器与 138 节点 ASE 连线系统）核对实现与界面交互。
 
 在仓库根目录执行以下命令即可在本地实时预览双手册：
 

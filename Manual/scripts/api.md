@@ -248,6 +248,14 @@ public static Vector3 SmoothDamp(
 
 所有延续均归属当前正在回调的 `F_Behaviour`，实体销毁或退出 Play Mode 时自动丢弃。
 
+## F_Graphics 与运行时画质 / 光追覆盖
+
+[`F_Graphics`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/a71c1cb/Source/FunctionLayer/Scripting/Managed/FlareErgonomics.cs#L795) 与 `EngineSession` 提供面向游戏内画质设置菜单的零停顿运行时渲染覆盖（离开场景或清除覆盖后自动回退当前场景 `RenderSettings`）：
+
+- **`F_Graphics.SetRayTracing(bool? enabled = null, F_RayTracingDenoiser? denoiser = null)`**：热切混合硬件光追总开关或空间重建模式（[`F_RayTracingDenoiser`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/a71c1cb/Source/FunctionLayer/Scripting/Managed/EngineSession.cs#L12)：`Raw = 0` / `Svgf = 1` / `Neural = 2`）；任一参数传 `null` 表示沿用场景设置。
+- **`F_Graphics.ResetRayTracing()`**：清除运行时光追覆盖，恢复场景默认值。
+- **`Scripts.Session.SetDepthOfField(float focusDistance, float focusRange, float blur)`**：运行时热覆盖电影景深对焦距离、清晰景深范围与散景虚化强度（`blur < 0` 清除覆盖）。
+
 ## 综合示例：射击交互与协程冷却
 
 ```csharp

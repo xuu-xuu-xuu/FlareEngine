@@ -59,7 +59,11 @@ const std::set<std::string> supported{
 - **`playerSettingsId`**：可选的游戏设置隔离 ID；留空时按项目名隔离，由 [`EngineSession.ConfigurePlayerQuality()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/FunctionLayer/Scripting/Managed/EngineSession.cs#L134) 取 SHA-256 映射到 `%LOCALAPPDATA%\FlareEngine\Players\<hash>\quality.txt`，通过 `MoveFileExW` 原子落盘（[`PlayerQualityPreference::Select()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/FunctionLayer/Application/PlayerQuality.cpp#L37)）。
 - **`qualityProfiles`**：定义 `performance`、`balanced`、`high` 三档画质覆盖项（[`QualityProfiles.h`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/CoreLayer/QualityProfiles.h#L13) 中的 `sampling`、`allowShadows`、`allowBloom`）。渲染每帧提取快照后，[`ApplyPlayerQuality()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/FunctionLayer/Application/PlayerQuality.cpp#L13) 只在临时 `FrameData` 上覆写开关，切回 `project` 档无需逆向修改场景世界。
 
-校验通过后，[`ValidateProject()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/ToolLayer/Tools/Project.cpp#L178) 会加载每一个模型、贴图、材质、音频、NavMesh、TOD、Prefab、场景、输入配置和游戏 UI 文档，验证全部交叉引用有效；再由 [`ExportProjectDependencies()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/ToolLayer/Tools/Project.cpp#L359) 导出含文件大小与 SHA-256 的 `dependencies.json`。
+校验通过后，[`ValidateProject()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/bcebbf3/Source/ToolLayer/Tools/Project.cpp#L178) 会加载每一个模型、贴图、材质、自定义着色器（含 `.fshader.hlsl`、`.fshader.json` 及 `.sky.hlsl` 外部天空着色器与 `render.skyShader` 引用）、音频、NavMesh、TOD、Prefab、场景、输入配置和游戏 UI 文档，验证全部交叉引用有效；再由 [`ExportProjectDependencies()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/ToolLayer/Tools/Project.cpp#L359) 导出含文件大小与 SHA-256 的 `dependencies.json`。
+
+::: info 发行构建与研发工具隔离
+正式分发包与 CI 发布均默认以 `-DFLARE_BUILD_DEVELOPMENT_TOOLS=OFF` 编译，离线测试工具与神经光追训练数据集采集代码（受 `FLARE_ENABLE_RT_DATASET_CAPTURE` 编译宏隔离）不会进入正式 `FlareEditor.exe` 或 `EngineNative.dll` 二进制中。
+:::
 
 ## 行为编译、预览与进程管理
 

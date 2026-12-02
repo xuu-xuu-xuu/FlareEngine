@@ -2,8 +2,9 @@
 
 欢迎使用 **Flare 引擎**！无论你是第一次做 3D 游戏，还是从其他引擎转过来，这份手册都能带你**纯点选、零命令行**完成建场景、导模型、写 C# 脚本、调光影到打包出独立 Windows 游戏 `Play.exe` 的完整流程。
 
-::: tip 刚拿到源码仓库？
-如果你还没有现成的 `FlareEditor.exe` 软件包，请先花几分钟看 [从源码启动编辑器](build-from-source.md) 编译并打开启动器。
+::: tip 还没装编辑器？两种方式立刻上手
+- **直接安装（推荐，零编译）**：前往 [GitHub Releases](https://github.com/xuu-xuu-xuu/FlareEngine/releases) 下载原生 Windows 安装程序（`FlareEngine-Setup-v0.2.0-x64.exe`）或绿色便携压缩包（`FlareEngine-Portable-v0.2.0-x64.zip`），装完即可双击启动器使用。
+- **从源码自行编译**：如果你希望自己编译引擎，请花几分钟看 [从源码启动编辑器](build-from-source.md)。
 :::
 
 ## 五步做出你的第一个可玩场景
@@ -25,22 +26,22 @@
 
 写玩法代码时，可直接按模块查阅每个类的完整方法签名、参数结构、返回值与示例：
 
-- [**API 总览与速查导航**](api/index.md) · [行为、实体、场景与特性](api/core.md) · [输入、相机、时间、数学与异步](api/input-math.md) · [物理、射线、碰撞与角色控制](api/physics.md) · [音频、粒子、导航、UI 与事件](api/systems.md)
+- [**API 总览与速查导航**](api/index.md) · [行为、实体、场景与特性](api/core.md) · [输入、相机、时间、数学与异步](api/input-math.md) · [物理、射线、碰撞与角色控制](api/physics.md) · [音频、粒子、导航、UI、昼夜与画质/光追](api/systems.md)
 
 ## 画面进阶：材质、布光与画质
 
 | 文档 | 你能学到什么 |
 | :--- | :--- |
-| [自定义 Shader 与 ASE 连线图](custom-shader.md) | 像 Unity 一样写单/多 Pass `.fshader.hlsl`（含卡通描边、发光叠加、隔墙 X-Ray 与热编译），或用 138 节点 ASE 连线图实时驱动场景模型与预览球。 |
-| [用渲染工作室调光](rendering-studio.md) | 观察清漆、绒布、拉丝金属等六种 PBR 材质，上手矩形补光与升级后的方向光 PSSM + Vogel 软阴影。 |
-| [给室内展厅布光](indoor-lighting.md) | 摆放投影点光与聚光灯，调节室内柔和阴影、屏幕空间间接光、实时倒影与体积雾。 |
-| [给玩家提供画质设置](player-quality.md) | 在项目设置里配好「性能优先 / 均衡 / 高画质」三档画质，玩家在游戏里按 `F10` 随时切换并自动记住。 |
+| [自定义 Shader 与 ASE 连线图](custom-shader.md) | 像 Unity 一样写单/多 Pass `.fshader.hlsl`（含植被透射、水体透明 SSR、4 槽自定义贴图、`.sky.hlsl` 天空着色器与零重启热编译），或用 138 节点 ASE 连线图实时驱动场景模型与预览球。 |
+| [用渲染工作室调光](rendering-studio.md) | 观察清漆、绒布、拉丝金属等六种 PBR 材质，上手矩形补光与升级后的最多 4 级方向光 PSSM + Vogel 软阴影。 |
+| [给室内展厅布光](indoor-lighting.md) | 摆放投影点光与聚光灯，调节室内柔和阴影、动态间接光、实时倒影、高度湍流体积雾与 DXR 硬件光追。 |
+| [给玩家提供画质设置](player-quality.md) | 在项目设置里配好「性能优先 / 均衡 / 高画质」三档画质，玩家按 `F10` 随时切换，也可在 C# 脚本用 `F_Graphics.SetRayTracing(...)` 热切光追与神经降噪。 |
 
 ## 玩法系统、骨骼动画与成片导出
 
 | 文档 | 你能学到什么 |
 | :--- | :--- |
-| [预制体、拖放落场与玩法系统](gameplay-systems.md) | 拖实体做预制体、触发器、键鼠/手柄动作输入、3D 空间音频、GPU 粒子、导航网格烘焙与 DXR 硬件光追。 |
+| [预制体、拖放落场与玩法系统](gameplay-systems.md) | 拖实体做预制体、触发器、键鼠/手柄动作输入、3D 空间音频、GPU 粒子、导航网格烘焙与 DXR 硬件光追（默认纯 HLSL 双阶段神经重建 `SENN2`）。 |
 | [让模型播放骨骼动画](animate-model.md) | 导入带骨骼动作的 GLB，在视口里直接预览动作片段，并用脚本按事件切换动作。 |
-| [连续抓帧并导出 MP4](record-video.md) | 一键打包独立可运行的 `Play.exe`，并可同步录制恒定帧率 H.264 成片 `clip.mp4`。 |
-| [物理、渲染和资源工具](feature-tools.md) | 刚体与胶囊角色控制器配置、场景渲染参数、离线几何/贴图烘焙工具、游戏 UI 画布与昼夜时间轴。 |
+| [连续抓帧并导出 MP4](record-video.md) | 一键打包独立可运行的 `Play.exe`，并可同步录制最高 4K（`3840×2160`）恒定帧率 H.264 成片 `clip.mp4`。 |
+| [物理、渲染和资源工具](feature-tools.md) | 刚体与胶囊角色控制器配置、4 级 PSSM / 程序化天空体积云 / 电影级后处理（景深、暗角、色差、胶片颗粒）、离线烘焙工具、游戏 UI 画布与昼夜时间轴。 |

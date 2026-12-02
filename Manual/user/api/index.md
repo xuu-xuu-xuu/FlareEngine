@@ -22,7 +22,7 @@
 | [**核心：行为、实体、场景与特性**](core.md) | `F_Behaviour`、`F_Entity`、`F_Transform`、`F_EntityReference`、`F_Color`、`F_Scene`、`[F_Expose]` 等 8 项特性 | 生命周期回调、移动旋转朝向、父子层级、查找/克隆/销毁实体、面板暴露字段 |
 | [**输入、光标、相机、时间、数学与异步**](input-math.md) | `F_Input`、`F_Key`、`F_MouseButton`、`F_InputActions`、`F_Cursor`、`F_Camera`、`F_Ray`、`F_Time`、`F_Math`、`F_Quat`、`F_Log`、`F_Await` | 键鼠与手柄输入、FPS 锁鼠标、屏幕点选射线、帧时间与慢放、平滑阻尼、主线程延时 |
 | [**物理、射线、碰撞流形与角色控制**](physics.md) | `F_Physics`、`F_RaycastHit`、`F_Contact`、`F_Rigidbody`、`F_BoxBodyDescription`、`F_SphereBodyDescription`、`F_RigidBodyState`、`F_CharacterController`、`F_CharacterDescription`、`F_CharacterState` | 射线检测与碰撞层掩码、真实撞击点/法线/冲量、刚体施力与推力、胶囊角色移动跳跃 |
-| [**音频、粒子、导航、UI、事件、昼夜与画质**](systems.md) | `F_Audio`、`F_AudioPlayDescription`、`F_AudioVoiceHandle`、`F_Particles`、`F_Navigation`、`F_NavPath`、`F_NavPathStatus`、`F_GameUi`、`F_UiElement`、`ScriptEvents`、`ScriptCommands`、`TimeOfDay`、`F_QualityLevel` | 3D 空间音效、粒子爆发控制、NavMesh 寻路、HUD 与按钮绑定、跨脚本事件、昼夜时间与画质档位 |
+| [**音频、粒子、导航、UI、昼夜与画质/光追**](systems.md) | `F_Audio`、`F_Particles`、`F_Navigation`、`F_GameUi`、`F_UiElement`、`ScriptEvents`、`ScriptCommands`、`TimeOfDay`、`F_QualityLevel`、`F_Graphics`、`F_RayTracingDenoiser` | 3D 空间音效、粒子爆发控制、NavMesh 寻路、HUD 与按钮绑定、跨脚本事件、昼夜时间、画质档位、硬件光追/神经降噪与电影景深 |
 
 ## 常用“从哪里拿到它”速查
 
@@ -35,5 +35,5 @@
 | 物理射线与全局物理查询 | `F_Physics.Raycast(...)`（静态门面，直接调用） | [物理篇](physics.md) |
 | 音频 / 粒子 / 导航 / 动作输入 / UI | `Audio` / `Particles` / `Navigation` / `Actions` / `Ui`（基类内置属性） | [输入与数学篇](input-math.md) · [系统篇](systems.md) |
 | 事件总线 / 单播命令 / UI 动作路由 | `Scripts.Events`（或基类 `Subscribe<T>`） / `Scripts.Commands` / `Scripts.UiActions` | [系统篇](systems.md) |
-| 昼夜系统 / 玩家画质档位 | `Scripts.Session.TimeOfDay` / `Scripts.Session.PlayerQuality` | [系统篇](systems.md) |
+| 昼夜系统 / 玩家画质 / 光追与景深 | `Scripts.Session.TimeOfDay` / `Scripts.Session.PlayerQuality` / `F_Graphics.SetRayTracing(...)` / `Scripts.Session.SetDepthOfField(...)` | [系统篇](systems.md) |
 | 时间 / 数学 / 四元数 / 日志 / 异步 | `F_Time` / `F_Math` / `F_Quat` / `F_Log` / `F_Await`（静态类） | [输入与数学篇](input-math.md) |

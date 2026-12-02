@@ -1,13 +1,13 @@
 # 阴影、分簇灯光与环境遮蔽
 
-这篇文档完整拆解 Flare Engine 的直接光阴影、局部光阴影、Forward+ 256 盏点光源分簇，以及基于深度/法线预通道的屏幕空间遮蔽（GTAO 与接触阴影）。同时重点讲透最新一代阴影滤波升级：PSSM `λ = 0.80` 切分、硬件双线性比较采样器 `s1`、4-tap 4×4 三次 B 样条 PCF、16-tap IGN 旋转黄金角 Vogel PCSS、局部光 12-tap Vogel 软阴影以及 IGN 接触阴影抖动。
+这篇文档完整拆解 Flare Engine 的直接光阴影、局部光阴影、Forward+ 256 盏点光源分簇，以及基于深度/法线预通道的屏幕空间遮蔽（GTAO 与接触阴影）。同时重点讲透最新一代阴影滤波升级：最多 **4 级**、可调 `λ`（默认 `0.80`）的 PSSM 切分、硬件双线性比较采样器 `s1`、4-tap 4×4 三次 B 样条 PCF、16-tap IGN 旋转黄金角 Vogel PCSS、局部光 12-tap Vogel 软阴影以及 IGN 接触阴影抖动。
 
 ## 一帧阴影与遮蔽的执行管线
 
 ```text
                        ┌───────────────────────────────────────────────────────┐
                        │  1. Shadow Pass（D3D12Shadow）                         │
-                       │  · 方向光：单图 或 3 级 PSSM CSM (D32 Texture2DArray)  │
+                       │  · 方向光：单图 或 1..4 级 PSSM CSM (D32 Texture2DArray)│
                        │  · 局部光：最多 8 盏（点光×6面 / 聚光×1层，512×512）    │
                        └──────────────────────────┬────────────────────────────┘
                                                   │ t3 (方向阴影) / t25 (局部阴影)
@@ -36,24 +36,25 @@
 
 ## 方向光阴影与 PSSM 级联切分
 
-单图方向光由 [`PrepareDirectionalShadow()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/FunctionLayer/Rendering/ShadowSystem.cpp#L9) 构造正交投影并做 texel 对齐；开启 `render.cascades` 后，[`PrepareDirectionalCascadeShadow()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/FunctionLayer/Rendering/ShadowSystem.cpp#L39) 调用纯数学层 [`PrepareCascadeShadows()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/FunctionLayer/Rendering/CascadeShadow.cpp#L101) 为相机视锥生成最多 **3 级**光空间投影，最后由 [`RecordD3D12Shadow()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/PlatformLayer/Graphics/D3D12/D3D12Shadow.cpp#L252) 录制到 `D32_FLOAT` 深度数组。
+单图方向光由 [`PrepareDirectionalShadow()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/FunctionLayer/Rendering/ShadowSystem.cpp#L9) 构造正交投影并做 texel 对齐；开启 `render.cascades` 后，[`PrepareDirectionalCascadeShadow()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/FunctionLayer/Rendering/ShadowSystem.cpp#L39) 调用纯数学层 [`PrepareCascadeShadows()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/bcebbf3/Source/FunctionLayer/Rendering/CascadeShadow.cpp) 为相机视锥生成最多 **4 级**（`CascadeShadowMaximumCascades = 4`，默认 3 级，最远覆盖距离上限 `2000 m`）光空间投影，最后由 [`RecordD3D12Shadow()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/bcebbf3/Source/PlatformLayer/Graphics/D3D12/D3D12Shadow.cpp) 录制到 `D32_FLOAT` 深度数组。
 
-### PSSM 对数-线性混合切分（λ = 0.80）与防抖动
+### PSSM 可调对数-线性混合切分（默认 λ = 0.80）与防抖动
 
-早期的固定比例切分 `{0.10, 0.35, 1.0}` 在大范围场景下近景级联依然偏稀。现行主线采用 Zhang et al. 的 **PSSM 实用切分公式**（`λ = 0.80`），大幅加密第 0、1 级联的近景纹素密度，同时保留足够远的过渡区间：
+早期的固定比例切分 `{0.10, 0.35, 1.0}` 在大范围场景下近景级联依然偏稀。现行主线采用 Zhang et al. 的 **PSSM 实用切分公式**，并通过场景设置 `render.cascadeSplitLambda`（范围 `[0, 1]`，默认 `0.80`）灵活平衡近景加密密度与远景覆盖（`1..3` 级保留兼容基数，4 级覆盖超大场景远距）：
 
 ```cpp
 // Source/FunctionLayer/Rendering/CascadeShadow.cpp#L14
-// PSSM 实用对数-线性混合切分（Zhang et al.）：加密第 0/1 级联近景纹素密度，同时保证远端平滑衔接。
-float ComputePracticalSplitDistance(float nearPlane, float shadowDistance, std::uint32_t cascadeIndex)
+// PSSM 实用对数-线性混合切分（Zhang et al.）：大幅加密近景级联纹素密度，1..3 级保持既有基数兼容，4 级覆盖完整远端距离。
+float ComputePracticalSplitDistance(
+    float nearPlane, float shadowDistance, std::uint32_t cascadeIndex, std::uint32_t splitBasis, float splitLambda)
 {
-    if (cascadeIndex + 1 >= CascadeShadowMaximumCascades) return shadowDistance;
+    if (cascadeIndex + 1 >= splitBasis) return shadowDistance;
     const double n = std::max(double(nearPlane), 1e-4);
     const double f = std::max(double(shadowDistance), n + 1e-4);
-    const double t = double(cascadeIndex + 1) / double(CascadeShadowMaximumCascades);
+    const double t = double(cascadeIndex + 1) / double(splitBasis);
     const double logarithmic = n * std::pow(f / n, t);
     const double uniform     = n + (f - n) * t;
-    constexpr double lambda  = 0.80;
+    const double lambda      = std::clamp(double(splitLambda), 0.0, 1.0);
     return float(lambda * logarithmic + (1.0 - lambda) * uniform);
 }
 ```
@@ -306,7 +307,7 @@ float AoContact(int2 screenPixel, float3 center, float3 normal)
 
 | 场景设置键 / 字段 | 作用 | 调试与排查手段 |
 | --- | --- | --- |
-| `render.cascades` | 启用最多 3 级 PSSM 方向光级联 | 打开 `cascadeDebug` 查看红/绿/蓝三级分带与混合过渡区 |
+| `render.cascades` / `cascadeCount` / `cascadeSplitLambda` | 启用最多 4 级（`1..4`）可调 `λ` PSSM 方向光级联（最远 `2000 m`） | 打开 `cascadeDebug` 查看各级联分带颜色与混合过渡区 |
 | `render.shadowPcss` | 在级联 + PCF 上启用 16-tap Vogel PCSS | `ShadowFilterDebug::Visibility` (1) 查看纯可见度；`(2)` 分别以 RGB 输出半影世界半径、遮挡间距、命中比 |
 | `render.clusteredLighting` | 启用 256 盏点光 Forward+ 分簇 | 打开 `render.clusterDebug` 显示每簇灯数热力图；读回 `clusterCounters[6]` 查是否溢出 |
 | `render.gtao` / `render.contactShadows` | 启用半分辨率 GTAO 与接触阴影 | 查看 `D3D12Presentation::screenSpaceStatistics.fallback` 诊断回退原因（如 `IncompleteGeometry`） |

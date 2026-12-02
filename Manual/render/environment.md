@@ -55,7 +55,14 @@ if (strengths.z > 0)
 | --- | --- | --- |
 | `render.indirect` | [`DiffuseBounce()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Resources/Shaders/IndoorLighting.hlsl#L119) 在 1/4 分辨率采样周围可见表面计算单次漫反射反弹，经 `CSTemporalAccumulate` + 3 趟 `CSATrousFilter` 降噪后，由 [`ReconstructDiffuse()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Resources/Shaders/IndoorLighting.hlsl#L322) 结合平面距离与法线重建到全屏 | 保留基础环境/探针光；屏幕外的发光或高反光表面无法提供反弹（需屏幕外反弹请用 [硬件光追 RTGI](ray-tracing.md)） |
 | `render.reflections` | [`ReflectionHit()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Resources/Shaders/IndoorLighting.hlsl#L346) 在视空间追踪并二分细分命中，[`ReflectedChange()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Resources/Shaders/IndoorLighting.hlsl#L388) 按菲涅耳与置信度替换环境镜面项 | 粗糙度 `≥ 0.68` 直接跳过追踪；未命中或临近屏幕边缘时平滑退回环境立方体 |
-| `render.volumetricFog` | [`ApplyFog()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Resources/Shaders/IndoorLighting.hlsl#L478) 按 Beer–Lambert 计算透射率：方向光沿射线采样 16 点阴影可见度；每盏局部灯在射线穿过其影响球的区间取 16 个等角度样本以密集捕捉近灯体积光束 | 积分截止于首个不透明表面深度或 `render.fogDistance`；透明物体深度不参与本次体积积分 |
+| `render.volumetricFog` | [`ApplyFog()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Resources/Shaders/IndoorLighting.hlsl#L478) 按 Beer–Lambert 计算透射率：方向光沿射线采样 16 点阴影可见度；每盏局部灯在射线穿过其影响球的区间取 16 个等角度样本；支持海拔指数衰减（`render.fogHeightFalloff` / `fogBaseHeight`）、太阳前向散射光晕（`render.fogSunScatter`）及 3D 动态湍流（`render.fogTurbulence` / `fogWindSpeed`） | 积分截止于首个不透明表面深度或 `render.fogDistance`（上限 `5000 m`）；透明物体深度不参与本次体积积分 |
+
+## 程序化天空、体积云与自定义天空着色器（`.sky.hlsl`）
+
+除静态 HDR 立方体贴图外，[`Resources/Shaders/Sky.hlsl`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/bcebbf3/Resources/Shaders/Sky.hlsl) 现原生支持全屏程序化天空、体积云步进与外部自定义天空着色器：
+
+- **程序化天空与体积暴风云**：开启 `render.proceduralSky` 后，按 `render.skyZenithColor` / `skyHorizonColor` / `skyGroundColor` 与主方向光绘制天空渐变与太阳盘；当 `render.cloudCoverage > 0` 时，在地平线以上地球曲率球壳（海拔 `1,050 m ~ 2,950 m`）内执行 18 步 Perlin–Worley 混合云密度光线步进，配合 IGN 逐像素抖动消除水平分层并由 Henyey–Greenstein 双相位函数计算太阳散射银边（受 `render.cloudDensity` / `cloudSpeed` 与帧时间驱动）。
+- **自定义天空着色器（`.sky.hlsl`）**：将遵循 [`Resources/Shaders/UserSkyContract.hlsli`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/bcebbf3/Resources/Shaders/UserSkyContract.hlsli)（入参 `FlareSkyInput`：含 `viewDir`、`screenUv`、`sunDir`、`sunIntensity`、`sunColor`、`zenithColor`、`horizonColor`、`groundColor`、`cloudCoverage`、`cloudDensity`、`cloudSpeed`、`time`）的 `.sky.hlsl` 资产绑定至 `render.skyShader`，渲染器会以 `SE_USER_SKY` 宏热编译并随编辑保存实时刷新，无需修改引擎源码；`ProjectTool` 校验与 `Export-Game.ps1` 打包已同步识别 `.sky.hlsl` 资产。
 
 ## 大气、雾与反射的 CPU 参考模型
 

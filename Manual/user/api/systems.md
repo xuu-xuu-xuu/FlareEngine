@@ -1,6 +1,6 @@
-# 音频、粒子、导航、UI、事件、昼夜与画质 API
+# 音频、粒子、导航、UI、昼夜与画质 / 光追 API
 
-本页整理 `FlareEngine` 命名空间下 6 套运行时玩法系统的完整 C# API：**3D 空间音频（`F_Audio`）、粒子控制（`F_Particles`）、导航寻路（`F_Navigation`）、游戏界面（`F_GameUi` / `F_UiElement` / `UiActionBindings`）、跨脚本事件与命令（`ScriptEvents` / `ScriptCommands`），以及昼夜时间与玩家画质（`TimeOfDayService` / `EngineSession.PlayerQuality`）**。所有签名、默认值与约束均已与现行源码逐行核对，可直接照抄使用。
+本页整理 `FlareEngine` 命名空间下 6 套运行时玩法与图形控制系统的完整 C# API：**3D 空间音频（`F_Audio`）、粒子控制（`F_Particles`）、导航寻路（`F_Navigation`）、游戏界面（`F_GameUi` / `F_UiElement` / `UiActionBindings`）、跨脚本事件与命令（`ScriptEvents` / `ScriptCommands`），以及昼夜时间、画质档位、硬件光追与电影景深（`TimeOfDayService` / `EngineSession` / `F_Graphics`）**。所有签名、默认值与约束均已与现行源码逐行核对，可直接照抄使用。
 
 ## 快速入口：在 `F_Behaviour` 中如何访问
 
@@ -15,6 +15,8 @@
 | 单播命令 | `Scripts.Commands` | `ScriptCommands` | 同步发给单一接收者并立即获得 `bool` 处理结果 |
 | 昼夜时间 | `Scripts.Session.TimeOfDay` | `TimeOfDayService` | 读取太阳/天空/时间快照、跳转时刻、调整流速 |
 | 玩家画质 | `Scripts.Session.PlayerQuality` | `F_QualityLevel`（旧名 `QualityLevel`） | 查询或切换并持久化玩家画质档位 |
+| 硬件光追与降噪 | `F_Graphics`（静态类，直接调用） | `F_Graphics` / `F_RayTracingDenoiser` | 运行时热切混合硬件光追开关与降噪档位（`Neural` / `SVGF` / `Raw`） |
+| 电影景深覆盖 | `Scripts.Session.SetDepthOfField(...)` | `EngineSession` | 运行时动态修改对焦距离、焦深范围与散景虚化强度 |
 
 ::: tip 命名兼容说明
 `F_Audio`、`F_Particles`、`F_Navigation`、`F_GameUi`、`F_UiElement` 等类同时保留无前缀子类/同名结构体（`Audio`、`Particles`、`Navigation`、`GameUi`、`UiElement`、`AudioPlayDescription`、`AudioVoiceHandle`、`NavPath`、`NavPathStatus`、`QualityLevel`）。多数值类型之间提供隐式双向转换，但枚举 `F_QualityLevel` 与 `QualityLevel`、`F_NavPathStatus` 与 `NavPathStatus` 在互相赋值时需显式强转，下文会在对应位置明确标注。
@@ -821,6 +823,8 @@ public class ShopPedestal : F_Behaviour
 | `QualityLevel PlayerQuality { get; set; }` | 写入合法档位值（可由 `(QualityLevel)F_QualityLevel.High` 转换） | 读取当前生效画质档位，或即时切换并持久化到玩家本地偏好文件 |
 | `void ConfigurePlayerQuality(string gameId, bool showMenu = true, string? profilesJson = null)` | `gameId`：非空游戏唯一标识；`showMenu`：是否启用内置 `F10` 菜单；`profilesJson`：三档覆盖 JSON（`null` 表示 `"{}"`） | **仅在窗口运行前由独立游戏宿主调用**；将画质文件定位到 `%LOCALAPPDATA%\FlareEngine\Players\<SHA256(gameId)>\quality.txt` |
 | `void SetLook(int mode, float blend = 1f)` | `mode`：`0` 基础色 / `1` 白模 / `2` Toon / `-1` 清除并恢复场景设置；`blend`：混合权重 | 运行时切换全局外观覆盖模式 |
+| `void SetDepthOfField(float focusDistance, float focusRange, float blur)` | `focusDistance`：对焦距离（米）；`focusRange`：清晰焦深范围（米）；`blur`：散景强度 `0..1`（传负数清除覆盖并恢复场景设置） | 运行时动态热覆盖 20-Tap Vogel 散景电影景深 |
+| `void SetRayTracing(bool? enabled = null, F_RayTracingDenoiser? denoiser = null)` | `enabled`：`true` 开 / `false` 关 / `null` 沿用场景；`denoiser`：降噪档位或 `null` 沿用场景 | 运行时热覆盖 DXR 1.1 混合硬件光追开关与空间重建模式（静态快捷入口见下方 `F_Graphics`） |
 | `void SetSky(SkyState? state)` | `state`：`SkyState` 结构体（含 `Zenith`/`Horizon`/`Ground`/`SunColor`、`SunIntensity`、`SunAngularRadius`，颜色为线性 `0..1`），传 `null` 恢复场景默认 | 运行时覆盖程序化天空颜色与太阳盘参数 |
 
 ::: warning 编辑器预览下读写 `PlayerQuality` 的注意事项
@@ -828,7 +832,51 @@ public class ShopPedestal : F_Behaviour
 2. `EngineSession.PlayerQuality` 的属性声明类型为兼容枚举 `QualityLevel`，与 `F_QualityLevel` 数值完全一致；脚本中若使用 `F_QualityLevel` 枚举，读写时请做显式转换：`(F_QualityLevel)Scripts.Session.PlayerQuality` 与 `Scripts.Session.PlayerQuality = (QualityLevel)level`。
 :::
 
-### 6.3 示例：监听日出日落自动开关街灯 + 快捷键切时间与画质
+### 6.3 硬件光追与降噪热切换：`F_Graphics` 与 `F_RayTracingDenoiser` {#ray-tracing}
+
+源码位置：[`FlareErgonomics.cs#L795`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/a71c1cb/Source/FunctionLayer/Scripting/Managed/FlareErgonomics.cs#L795) · [`EngineSession.cs#L12`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/a71c1cb/Source/FunctionLayer/Scripting/Managed/EngineSession.cs#L12)
+
+**`F_RayTracingDenoiser`** — 硬件光线追踪空间降噪重建模式枚举：
+
+| 枚举值 | 数值 | 含义 |
+| :--- | :--- | :--- |
+| `Raw` | `0` | 原始追踪直出（仅用于对比噪点与调试） |
+| `Svgf` | `1` | 传统 3 趟 À-Trous 小波降噪 |
+| `Neural` | `2` | 纯 SM 6.5 HLSL 双阶段片上神经重建（`SENN2`，默认推荐；显卡不支持时自动无损回退 `Svgf`） |
+
+**`F_Graphics` 静态方法（零配置，适合自制游戏画质设置页与快捷键对比）：**
+
+| 方法签名 | 参数说明 | 说明 |
+| :--- | :--- | :--- |
+| `static void SetRayTracing(bool? enabled = null, F_RayTracingDenoiser? denoiser = null)` | `enabled`：覆盖总开关；`denoiser`：覆盖降噪模式（传 `null` 表示该项不覆盖、沿用场景原值） | 即时在运行态生效，不修改磁盘场景文件；硬件不支持 DXR 1.1 时安全无损回退光栅 |
+| `static void ResetRayTracing()` | 无 | 清除所有运行时光追覆盖，恢复当前场景 `RenderSettings` 的默认配置 |
+
+```csharp
+using FlareEngine;
+
+public class RayTracingAndDofHotkeys : F_Behaviour
+{
+    public override void F_Update(float delta)
+    {
+        // F6: 开启混合硬件光追并启用纯 HLSL 神经重建 (SENN2)
+        if (F_Input.KeyDown(F_Key.F6))
+            F_Graphics.SetRayTracing(enabled: true, denoiser: F_RayTracingDenoiser.Neural);
+
+        // F7: 保持光追开启，切到传统 SVGF 对比画质与帧率
+        if (F_Input.KeyDown(F_Key.F7))
+            F_Graphics.SetRayTracing(enabled: true, denoiser: F_RayTracingDenoiser.Svgf);
+
+        // F9: 恢复当前场景默认光追配置，并开关一次过场近景景深
+        if (F_Input.KeyDown(F_Key.F9))
+        {
+            F_Graphics.ResetRayTracing();
+            Scripts.Session.SetDepthOfField(focusDistance: 3.5f, focusRange: 2.0f, blur: 0.65f);
+        }
+    }
+}
+```
+
+### 6.4 示例：监听日出日落自动开关街灯 + 快捷键切时间与画质
 
 ```csharp
 using FlareEngine;

@@ -175,7 +175,7 @@ internal static partial int SetUpdate(
 | 子系统 | 托管入口 | 原生导出分片（`Source/FunctionLayer/Scripting/NativeBridge/`） |
 | :--- | :--- | :--- |
 | 会话、窗口、抓帧与编辑桥 | `EngineSession` | `NativeSessionExports.inl`、`NativeRenderExports.inl` |
-| 实体、变换、克隆与场景服务 | `F_Entity`、`F_Scene`、`SceneService` | `NativeWorldExports.inl` |
+| 实体、变换、克隆、外观/景深/光追覆盖与场景服务 | `F_Entity`、`F_Scene`、`F_Graphics`、`SceneService` | `NativeWorldExports.inl`（含 `flare_session_set_look` / `flare_session_set_dof` / `flare_session_set_ray_tracing`） |
 | 刚体、射线、触发器与角色控制 | `Physics`、`F_RigidBody`、`F_CharacterController` | `NativePhysicsExports.inl` |
 | 键鼠输入、动作表与光标模式 | `F_Input`、`F_InputActions`、`F_Cursor` | `NativeInputExports.inl` |
 | 3D 音频 / 粒子 / 导航 | `F_Audio`、`F_Particles`、`F_Navigation` | `NativeAudioExports.inl`、`NativeParticlesExports.inl`、`NativeNavigationExports.inl` |

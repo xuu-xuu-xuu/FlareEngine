@@ -35,8 +35,8 @@
 2. 用鼠标点击，或按 **`↑` / `↓`** 方向键在 **跟随项目 / 性能优先 / 均衡 / 高画质** 之间挑选档位。
 3. 点击 **应用并保存**（或按 **`Enter`**），画面立即切换生效并永久记录到当前 Windows 用户的本地配置目录；按 **`Esc`** 或点 **取消** 则保留原画质。
 
-::: info C# 脚本也能读写当前画质档位吗？
-可以。如果有自制设置页面，可在脚本里通过 `EngineSession.PlayerQuality`（枚举 `F_QualityLevel.Project / Performance / Balanced / High`）查询或切换档位。
+::: info C# 脚本也能读写当前画质档位与硬件光追吗？
+可以。如果有自制设置页面，可在脚本里通过 `Scripts.Session.PlayerQuality`（枚举 `F_QualityLevel.Project / Performance / Balanced / High`）查询或切换整体画质档位，并可用 `F_Graphics.SetRayTracing(enabled, F_RayTracingDenoiser.Neural / Svgf / Raw)` 与 `F_Graphics.ResetRayTracing()` 实时热切硬件光追开关与降噪重建模式（详见 [昼夜与画质/光追 API](api/systems.md#ray-tracing)）。
 :::
 
 ::: warning 什么情况下菜单里只能选「跟随项目」？

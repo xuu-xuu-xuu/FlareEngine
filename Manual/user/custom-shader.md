@@ -96,6 +96,7 @@ Shader "NewSurfaceShader"
 | `_Tiling ("UV 平铺", Vector2) = (2, 2)` | `float2` | 二维向量输入 |
 | `_Direction ("风向", Vector3) = (1, 0, 0)` | `float3` | 三维向量输入 |
 | `_Extra ("四维参数", Vector) = (1, 1, 0, 0)` | `float4` | 四维向量输入 |
+| `_DetailTex ("细节贴图", 2D) = "white" {}` | 自定义贴图槽（最多 4 张） | 材质面板贴图资产拖拽槽（支持 `"white"` / `"black"` / `"gray"` / `"bump"` 默认值，`tex2D(_DetailTex, uv)` 采样） |
 
 > **兼容提示**：从 Unity 粘贴代码时常见的 `_MainTex ("Albedo", 2D) = "white" {}`、`CGPROGRAM ... ENDCG`、`#pragma surface ...`、`fixed4`、`struct Input { ... };` 均已原生兼容，无需手动删改即可直接编译运行。
 
@@ -103,7 +104,7 @@ Shader "NewSurfaceShader"
 
 | 状态指令 | 可选值 | 说明 |
 | :--- | :--- | :--- |
-| `Shading` | `Lit`（默认）/ `Toon` / `Unlit` | `Lit` 走完整物理 PBR 光照与软阴影；`Toon` 为柔和卡通色阶光照；`Unlit` 仅输出无光照颜色与自发光。 |
+| `Shading` | `Lit`（默认）/ `Toon` / `Unlit` / `Foliage` | `Lit` 走完整物理 PBR 光照与软阴影；`Toon` 为柔和卡通色阶光照；`Unlit` 仅输出无光照颜色与自发光；**`Foliage`** 面向树叶/草丛，自动启用双面背光透射光照（配合 `o.Translucency`）。 |
 | `Blend` | `Opaque` / `Cutout` / `Transparent` / `Additive` | 不透明、Alpha 镂空、标准半透明混合（兼容 `SrcAlpha OneMinusSrcAlpha`）或发光叠加（兼容 `SrcAlpha One` / `One One`）。 |
 | `Cull` | `Back`（默认）/ `Front` / `Off` | `Back` 背面剔除；**`Front` 正面剔除**（背面法线外扩卡通描边专用）；`Off` 双面渲染。 |
 | `ZWrite` | `On`（默认）/ `Off` | 是否写入深度缓冲（叠加流光壳、半透明护盾常用 `ZWrite Off`）。 |
@@ -139,6 +140,9 @@ Shader "NewSurfaceShader"
 | `o.Emission` | `float3` | 自发光颜色（支持大于 `1.0` 触发 HDR Bloom 辉光） |
 | `o.Metallic` | `float` | 金属度 `[0, 1]` |
 | `o.Smoothness`（或 `o.Roughness`） | `float` | 光滑度 `[0, 1]`（`1` 为镜面光滑；习惯写 `o.Roughness` 同样支持） |
+| `o.Occlusion` | `float` | 烘焙微环境遮蔽 `[0, 1]`（默认 `1.0`） |
+| `o.Specular` | `float` | 电介质镜面反射率 `[0, 1]`（默认 `0.5` 对应 `F0 = 0.04`；写实水体可设为 `0.25` 对应 `F0 = 0.02`） |
+| `o.Translucency` | `float` | 叶片/薄介质背光透射强度 `[0, 1]`（`Shading Foliage` 下默认 `0.45`） |
 | `o.Alpha` | `float` | 不透明度 `[0, 1]`（配合 `Cutout` 或 `Transparent`） |
 | `o.AlphaCutoff` | `float` | `Cutout` 镂空阈值（默认取材质 Cutoff，`o.Alpha < o.AlphaCutoff` 的像素与阴影同步镂空） |
 
@@ -308,6 +312,14 @@ Shader "Character/ToonOutlineXRay"
     }
 }
 ```
+
+### 8. 写实水体辅助函数与自定义天空着色器（`.sky.hlsl`）
+
+- **半透明水体折射与屏幕空间反射**：在 `Blend Transparent` 表面着色器中，可直接调用引擎内置的屏幕深度与不透明背景辅助函数，快速做出岸边水深渐变、折射底色与湖面远山倒影：
+  - `FlareWaterDepth(IN)` / `FlareWaterDepthAt(IN, uv)`：计算水面像素到水底不透明表面的线性视线水深（米）；
+  - `FlareSampleSceneColor(uv)` / `FlareSampleLinearSceneDepth(uv)`：采样水面背后已渲染的不透明 HDR 背景色与线性深度；
+  - `FlareTraceScreenReflection(IN, reflectDir, out reflColor)`：对透明水面执行 24 步屏幕空间反射步进（最远覆盖 `960 m` 并带屏幕边缘衰减），返回 `[0, 1]` 置信度。
+- **自定义程序化天空着色器（`.sky.hlsl`）**：除开启 **场景渲染设置 → 原生全屏程序化天空** 与体积云参数外，还可以在资源目录编写 `.sky.hlsl` 自定义天空着色器（入口可读取 `FlareSkyInput` 的 `viewDir`、`screenUv`、`sunDir`、`sunIntensity`、`sunColor`、`zenithColor`、`horizonColor`、`groundColor`、`cloudCoverage`、`cloudDensity`、`cloudSpeed`、`time`），并将其拖入 **场景渲染设置 → 外部天空着色器资产 (`render.skyShader`)**，保存切回窗口同样自动热编译生效。
 
 ---
 

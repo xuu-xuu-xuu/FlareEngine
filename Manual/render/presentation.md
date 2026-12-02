@@ -26,7 +26,7 @@ InitializeD3D12Presentation()（SwapChain / BackBuffers / D32 Depth / FrameConte
 
 - **全局图形上下文**：[`InitializeD3D12Context()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/PlatformLayer/Graphics/D3D12/D3D12Context.cpp#L251) 创建 DXGI Factory、枚举适配器、初始化 `ID3D12Device` 并探测硬件特性（如 `meshShaderTier1`、DXR 1.1 `RayTracingTier1_1`）。
 - **单窗口呈现状态**：[`InitializeD3D12Presentation()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/PlatformLayer/Graphics/D3D12/D3D12Presentation.cpp#L221) 为窗口创建 DXGI 交换链、默认深度缓冲、多帧槽 `D3D12FrameContext`（独立命令分配器、上传 Arena、时间戳查询堆）以及共享 `ID3D12Fence`。编辑器的浮动视口也拥有独立呈现目标，但复用同一设备的直接命令队列以保持单队列状态追踪契约。
-- **安全缩放重建**：[`ResizeD3D12Presentation()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/PlatformLayer/Graphics/D3D12/D3D12Presentation.cpp#L1562) 显式等待所有引用旧交换链与旧分辨率离屏目标的 GPU 工作完成后，再释放并按新尺寸重建缓冲，同时使历史缓冲（TAA / Hi-Z / SSGI / RT SVGF）失效重来。
+- **安全缩放重建**：[`ResizeD3D12Presentation()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/PlatformLayer/Graphics/D3D12/D3D12Presentation.cpp#L1562) 显式等待所有引用旧交换链与旧分辨率离屏目标的 GPU 工作完成后，再释放并按新尺寸重建缓冲，同时使历史缓冲（TAA / Hi-Z / SSGI / RT 神经与 SVGF 历史）失效重来。
 
 ## 一次绘制在后端做什么
 
@@ -36,7 +36,7 @@ InitializeD3D12Presentation()（SwapChain / BackBuffers / D32 Depth / FrameConte
 | --- | --- | --- |
 | `RecordD3D12Meshes()` | [`D3D12Mesh.cpp#L215`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/PlatformLayer/Graphics/D3D12/D3D12Mesh.cpp#L215) | 绑定 PSO、根签名、视口/裁剪区、逐绘制 `b0`（320 B）、帧/阴影/扩展常量与纹理描述符表，支持绑定去重缓存统计并调用 `DrawIndexedInstanced` |
 | `D3D12DepthPrepass` | [`D3D12DepthPrepass.h#L8`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/PlatformLayer/Graphics/D3D12/D3D12DepthPrepass.h#L8) | 在遮挡剔除模式下先写入近处遮挡物深度，为 Hi-Z 金字塔和主通道 `ReadOnlyLessEqual` 提前深度测试提供输入 |
-| `RecordD3D12PostProcess()` | [`D3D12PostProcess.cpp#L147`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/PlatformLayer/Graphics/D3D12/D3D12PostProcess.cpp#L147) | 依次驱动 TAA、自动曝光、Bloom、ToneMap、FXAA 与叠加层，支持 FrameGraph 瞬态别名目标 |
+| `RecordD3D12PostProcess()` | [`D3D12PostProcess.cpp#L147`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/a71c1cb/Source/PlatformLayer/Graphics/D3D12/D3D12PostProcess.cpp#L147) | 依次驱动 TAA、自动曝光、Bloom、ToneMap（色差/暗角/LUT）、FXAA（含 20-Tap 景深散景与 35mm 胶片颗粒）与叠加层，支持 FrameGraph 瞬态别名目标 |
 | `RecordD3D12ForwardOutput()` | [`D3D12Forward.cpp#L138`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/PlatformLayer/Graphics/D3D12/D3D12Forward.cpp#L138) | 在未启用完整后处理时，把线性 HDR 场景结果（可选采样 33³ LUT strip 或叠加阴影预览）直接输出到目标 RTV |
 
 所有 CPU 常量结构体与 HLSL `cbuffer` 之间的二进制契约均由 [`MaterialLayout.h`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/PlatformLayer/Graphics/MaterialLayout.h#L7) 中的 `static_assert(sizeof(...) && offsetof(...))` 和显式布局版本号（如 `PbrMaterialLayoutVersion=2`、`DepthNormalLayoutVersion=39`、`ShadingExtensionLayoutVersion=40`、`ParticleLayoutVersion=41`、`IndoorLightingLayoutVersion=42`）在编译期强校验。
