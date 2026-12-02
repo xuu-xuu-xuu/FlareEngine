@@ -58,11 +58,27 @@ std::recursive_mutex sessionsMutex;
 struct RuntimeAppearance
 {
     float lookMode=-1,lookBlend=0;
+    bool dofOverride=false;
+    float dofFocusDistance=10.0f,dofFocusRange=8.0f,dofBlur=0.0f;
+    int rtEnabledOverride=-1,rtDenoiserOverride=-1;
     std::optional<flare::SkyView> sky;
 
     void Apply(flare::FrameData& frame) const
     {
         if(lookMode>=0){frame.lookMode=lookMode;frame.lookBlend=lookBlend;}
+        if(dofOverride&&frame.post)
+        {
+            frame.post->dofFocusDistance=dofFocusDistance;
+            frame.post->dofFocusRange=dofFocusRange;
+            frame.post->dofBlur=dofBlur;
+        }
+        if(rtEnabledOverride>=0)
+        {
+            frame.rayTracing.enabled=(rtEnabledOverride!=0);
+            if(rtEnabledOverride>0)frame.depthNormals=true;
+        }
+        if(rtDenoiserOverride>=0)
+            frame.rayTracing.denoiser=static_cast<flare::rhi::RayTracingDenoiser>(rtDenoiserOverride);
         if(sky)frame.sky=*sky;
     }
 };

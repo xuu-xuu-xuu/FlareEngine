@@ -10,6 +10,17 @@ public enum F_QualityLevel { Project = 0, Performance = 1, Balanced = 2, High = 
 /// <summary>玩家运行时画质档位预设（兼容无前缀写法）。</summary>
 public enum QualityLevel { Project = 0, Performance = 1, Balanced = 2, High = 3 }
 
+/// <summary>混合硬件光线追踪降噪重建模式。</summary>
+public enum F_RayTracingDenoiser
+{
+    /// <summary>原始低采样直出（仅供调试对比）。</summary>
+    Raw = 0,
+    /// <summary>传统 3 趟时空小波边缘保持滤波（SVGF）。</summary>
+    Svgf = 1,
+    /// <summary>纯 SM 6.5 HLSL 双阶段片上神经网络重建（默认推荐）。</summary>
+    Neural = 2,
+}
+
 /// <summary>三维空间变换（局部或世界坐标系的位置、四元数旋转与缩放）。</summary>
 [StructLayout(LayoutKind.Sequential)]
 public struct F_Transform
@@ -157,6 +168,12 @@ public sealed unsafe partial class EngineSession : IDisposable
     // W06：运行时外观覆盖。mode 0 基础色 / 1 白模 / 2 Toon；传 -1 清除并回到场景设置。
     public void SetLook(int mode,float blend=1f)
         => Invoke(value=>{Check(NativeMethods.SetLook(value,mode,blend));return 0;});
+    /// <summary>运行时设置电影景深（对焦距离、清晰焦深范围与散景虚化强度 0..1；blur 传负数清除覆盖）。</summary>
+    public void SetDepthOfField(float focusDistance,float focusRange,float blur)
+        => Invoke(value=>{Check(NativeMethods.SetDof(value,focusDistance,focusRange,blur));return 0;});
+    /// <summary>运行时覆盖混合硬件光线追踪开关与降噪重建模式；传 null 清除对应项并回到场景默认设置。</summary>
+    public void SetRayTracing(bool? enabled=null,F_RayTracingDenoiser? denoiser=null)
+        => Invoke(value=>{Check(NativeMethods.SetRayTracing(value,enabled.HasValue?(enabled.Value?1:0):-1,denoiser.HasValue?(int)denoiser.Value:-1));return 0;});
     // W07：程序化天空覆盖；null 清除。颜色为显示线性 0..1，太阳方向仍来自场景方向光。
     public void SetSky(SkyState? state)
     {

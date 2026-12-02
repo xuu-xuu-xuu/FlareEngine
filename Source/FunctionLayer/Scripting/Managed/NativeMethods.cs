@@ -76,6 +76,10 @@ internal static unsafe partial class NativeMethods
     internal static partial int SetCameraFov(ulong handle,ulong stableId,float fov);
     [LibraryImport(Library, EntryPoint="flare_session_set_look")]
     internal static partial int SetLook(ulong handle,float mode,float blend);
+    [LibraryImport(Library, EntryPoint="flare_session_set_dof")]
+    internal static partial int SetDof(ulong handle,float focusDistance,float focusRange,float blur);
+    [LibraryImport(Library, EntryPoint="flare_session_set_ray_tracing")]
+    internal static partial int SetRayTracing(ulong handle,int enabledOverride,int denoiserOverride);
     [LibraryImport(Library, EntryPoint="flare_entity_set_mesh", StringMarshalling=StringMarshalling.Utf8)]
     internal static partial int SetMesh(ulong handle,ulong entity,string asset,uint length,int castsShadow,int receivesShadow);
     [LibraryImport(Library, EntryPoint="flare_camera_project_direction")]

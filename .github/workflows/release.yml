@@ -85,7 +85,7 @@ jobs:
 
           - **电影级大气、阴影与镜头后处理升级（v0.2.0 新增）**：新增 4 级级联阴影（支持 PSSM 对数-线性切分 $\lambda$、自适应近裁面 `casterPadding`、双线性 B 样条软阴影与静态阴影缓存）、程序化体积云与外部 `.sky.hlsl` 自定义天空着色器资产槽、三维风场湍流高度体积雾、16x 各向异性过滤与 RGBA8 Mipmap 链、跨显示器 2K/4K 窗口与 `4×SSAA` 超采样，以及原生电影镜头后处理三件套（防剪影红边径向光学色差、`cos^4` 线性暗角、SSAA 自适应 35mm 卤化银胶片颗粒）。
           - **PBR 表面与水体/植被扩展契约（v0.2.0 新增）**：`SurfaceShader` 新增 `Shading Foliage` 双面叶片透射着色模型、材质 `occlusionStrength` 与 `specular` 物理电介质控制、最多 4 路自定义 `2D` 贴图槽（支持 `tex2Dgrad`）及不透明场景深度/颜色采样（`FlareWaterDepth`、`FlareSampleSceneColor`、`FlareTraceScreenReflection`），开箱支持真实浅滩折射、焦散与屏幕空间水面反射。
-          - **DirectX 12 现代渲染与可视化着色器**：多散射 PBR、Forward+ 256 局部光、GTAO / SSGI / SSR、SM 6.5 Mesh Shader、带 SVGF 降噪的 DXR 1.1 混合硬件光线追踪，以及 Unity 风格多 Pass `.fshader.hlsl` 与 138 节点 ASE 可视化连线画布（`.fshader.json`）。
+          - **DirectX 12 现代渲染与神经光追**：多散射 PBR、Forward+ 256 局部光、GTAO / SSGI / SSR、SM 6.5 Mesh Shader、集成纯 SM 6.5 HLSL 双阶段片上神经重建（`20.5 KiB` `SENN2` 权重，支持 SVGF 自动回退）的 DXR 1.1 混合硬件光线追踪，以及 Unity 风格多 Pass `.fshader.hlsl` 与 138 节点 ASE 可视化连线画布（`.fshader.json`）。
           - **自研黑曜金编辑器与 .NET 10 C# 游戏导出**：零第三方 IMGUI 依赖，多窗口停靠与副屏浮动、原生中英文双语、C# 零重启热重载、刚体物理/寻路/骨骼动画/XAudio2 3D 音频、一键独立游戏 `Play.exe` 导出与 4K 60fps 固定步 MP4 视频录制。
 
           ### 在线文档

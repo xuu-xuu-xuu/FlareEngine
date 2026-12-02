@@ -274,7 +274,8 @@ void AppendSingleFeatureComponent(const EditorSession& session, const Localizati
                            pk == "render.fxaa" || pk == "render.taa" || pk == "render.autoExposure" ||
                            pk == "render.aces" || pk == "render.lutEnabled" || pk == "render.lutLift" ||
                            pk == "render.lutGamma" || pk == "render.lutGain" ||
-                           pk == "render.vignette" || pk == "render.chromaticAberration" || pk == "render.filmGrain"))
+                           pk == "render.vignette" || pk == "render.chromaticAberration" || pk == "render.filmGrain" ||
+                           pk == "render.dofBlur" || pk == "render.dofFocusDistance" || pk == "render.dofFocusRange"))
                 continue;
             if (rPost && !rBloom && (pk == "render.bloomThreshold" || pk == "render.bloomStrength")) continue;
             if (rPost && !rLut && (pk == "render.lutLift" || pk == "render.lutGamma" || pk == "render.lutGain")) continue;
@@ -339,7 +340,7 @@ void AppendSingleFeatureComponent(const EditorSession& session, const Localizati
             continue;
         }
         if ((pk == "render.cascadeCount" || pk == "render.cascadeResolution" ||
-             pk == "render.lookMode" || pk == "render.shadowFilterDebug") && std::holds_alternative<float>(value))
+             pk == "render.lookMode" || pk == "render.shadowFilterDebug" || pk == "render.rtDenoiser") && std::holds_alternative<float>(value))
         {
             const int iv = static_cast<int>(std::lround(std::get<float>(value)));
             EditorProperty row{std::string(pk), label, EditorPropertyType::Combo, std::to_string(iv), !property.editable, {}, title};
@@ -357,6 +358,14 @@ void AppendSingleFeatureComponent(const EditorSession& session, const Localizati
             {
                 row.options = {"0", "1", "2"};
                 row.optionLabels = {"0: PBR", "1: Clay", "2: Toon"};
+            }
+            else if (pk == "render.rtDenoiser")
+            {
+                row.options = {"0", "1", "2"};
+                row.optionLabels = {
+                    text.GetText("EditorUi.RtDenoiserRaw"),
+                    text.GetText("EditorUi.RtDenoiserSvgf"),
+                    text.GetText("EditorUi.RtDenoiserNeural")};
             }
             else
             {

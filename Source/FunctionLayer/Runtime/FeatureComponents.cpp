@@ -62,6 +62,9 @@ const std::array rendering{
     P{"render.vignette","Feature.Render.Vignette",PropertyType::Number,0.f,0.f,1.f},
     P{"render.chromaticAberration","Feature.Render.ChromaticAberration",PropertyType::Number,0.f,0.f,1.f},
     P{"render.filmGrain","Feature.Render.FilmGrain",PropertyType::Number,0.f,0.f,1.f},
+    P{"render.dofBlur","Feature.Render.DofBlur",PropertyType::Number,0.f,0.f,1.f},
+    P{"render.dofFocusDistance","Feature.Render.DofFocusDistance",PropertyType::Number,10.f,.05f,10000.f},
+    P{"render.dofFocusRange","Feature.Render.DofFocusRange",PropertyType::Number,8.f,.05f,10000.f},
     P{"render.lod","Feature.Render.Lod",PropertyType::Boolean,false},
     P{"render.hlod","Feature.Render.Hlod",PropertyType::Boolean,false},
     P{"render.hlodRadius","Feature.Render.HlodRadius",PropertyType::Number,0.f,0.f,100000.f},
@@ -130,7 +133,8 @@ const std::array rendering{
     P{"render.rtGi","Feature.Render.RtGi",PropertyType::Boolean,true},
     P{"render.rtGiStrength","Feature.Render.RtGiStrength",PropertyType::Number,1.f,0.f,4.f},
     P{"render.rtMaxDistance","Feature.Render.RtMaxDistance",PropertyType::Number,120.f,1.f,2000.f},
-    P{"render.rtSunAngularRadius","Feature.Render.RtSunAngularRadius",PropertyType::Number,.0093f,0.f,.15f}};
+    P{"render.rtSunAngularRadius","Feature.Render.RtSunAngularRadius",PropertyType::Number,.0093f,0.f,.15f},
+    P{"render.rtDenoiser","Feature.Render.RtDenoiser",PropertyType::Number,2.f,0.f,2.f}};
 const std::array rectangleLight{
     P{"rectangle.color","Feature.Rectangle.Color",PropertyType::Vector3,Vec3{1,1,1},0.f,65504.f},
     P{"rectangle.radiance","Feature.Rectangle.Radiance",PropertyType::Number,10.f,0.f,65504.f},

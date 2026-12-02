@@ -109,6 +109,8 @@ void ApplyFeatureFrameData(const World& world,FrameData& frame,RenderDefaults de
         frame.rayTracing.giStrength=number("render.rtGiStrength");
         frame.rayTracing.maxDistance=number("render.rtMaxDistance");
         frame.rayTracing.sunAngularRadius=number("render.rtSunAngularRadius");
+        frame.rayTracing.denoiser=static_cast<rhi::RayTracingDenoiser>(
+            std::clamp(static_cast<int>(std::lround(number("render.rtDenoiser"))),0,2));
         frame.todLighting=flag("render.todLighting");
         frame.depthNormals=flag("render.depthNormals");frame.gtao=flag("render.gtao");frame.contactShadows=flag("render.contactShadows");
         frame.aoRadius=number("render.aoRadius");frame.aoIntensity=number("render.aoIntensity");frame.contactLength=number("render.contactLength");
@@ -144,6 +146,7 @@ void ApplyFeatureFrameData(const World& world,FrameData& frame,RenderDefaults de
             rhi::PostProcessSettings settings;settings.bloom=flag("render.bloom");settings.bloomThreshold=number("render.bloomThreshold");settings.bloomStrength=number("render.bloomStrength");
             settings.fxaa=flag("render.fxaa");settings.taa=flag("render.taa");settings.supersample4x=flag("render.supersample4x");settings.autoExposure=flag("render.autoExposure");settings.lutEnabled=flag("render.lutEnabled");
             settings.vignette=number("render.vignette");settings.chromaticAberration=number("render.chromaticAberration");settings.filmGrain=number("render.filmGrain");
+            settings.dofBlur=number("render.dofBlur");settings.dofFocusDistance=number("render.dofFocusDistance");settings.dofFocusRange=number("render.dofFocusRange");
             settings.transientAliasing=frame.transientAliasing;
             const auto lift=std::get<Vec3>(get("render.lutLift")),gamma=std::get<Vec3>(get("render.lutGamma")),gain=std::get<Vec3>(get("render.lutGain"));
             const float l[]{lift.x,lift.y,lift.z},g[]{gamma.x,gamma.y,gamma.z},n[]{gain.x,gain.y,gain.z};

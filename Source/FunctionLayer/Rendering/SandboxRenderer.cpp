@@ -1739,6 +1739,11 @@ RenderResult SandboxRenderer::Render(const RenderFrame& frame, const Localizatio
                             settings->lutRevision=lutFile_.Status().revision;
                         }
                         settings->exposureDeltaSeconds=static_cast<float>(std::clamp(frame.updateDeltaSeconds,0.0,0.5));
+                        if(camera_)
+                        {
+                            settings->dofNearPlane=std::max(1e-3f,camera_->lens.nearPlane);
+                            settings->dofFarPlane=std::max(settings->dofNearPlane+0.1f,camera_->lens.farPlane);
+                        }
                         // 深度和覆盖用本帧抖动投影；历史颜色位于固定像素网格，速度只包含真实运动。
                         settings->taa=taaEnabled_;
                         if(taaEnabled_)

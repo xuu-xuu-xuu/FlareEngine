@@ -209,6 +209,10 @@ FLARE_API int32_t FLARE_CALL flare_entity_set_mesh(FLARE_Session session,FLARE_E
 FLARE_API int32_t FLARE_CALL flare_entity_set_camera_fov(FLARE_Session session,uint64_t entity_stable_id,float fov) FLARE_NOEXCEPT;
 // W06：运行时外观覆盖；mode<0 清除覆盖并回到场景 RenderSettings 的值。
 FLARE_API int32_t FLARE_CALL flare_session_set_look(FLARE_Session session,float mode,float blend) FLARE_NOEXCEPT;
+// 运行时景深覆盖；blur<0 清除覆盖并回到场景 RenderSettings 的值。
+FLARE_API int32_t FLARE_CALL flare_session_set_dof(FLARE_Session session,float focus_distance,float focus_range,float blur) FLARE_NOEXCEPT;
+// 运行时混合光追开关与降噪档位覆盖；enabled_override(-1 清除 / 0 关 / 1 开)，denoiser_override(-1 清除 / 0 Raw / 1 SVGF / 2 Neural)。
+FLARE_API int32_t FLARE_CALL flare_session_set_ray_tracing(FLARE_Session session,int32_t enabled_override,int32_t denoiser_override) FLARE_NOEXCEPT;
 // W07：世界方向投影到游戏相机的归一化屏幕坐标（左上原点，0..1）；不在前方时 in_front=0。
 FLARE_API int32_t FLARE_CALL flare_camera_project_direction(FLARE_Session session,uint64_t camera_stable_id,FLARE_Vector3 world_direction,FLARE_Vector2* screen_uv,int32_t* in_front) FLARE_NOEXCEPT;
 FLARE_API int32_t FLARE_CALL flare_camera_screen_point_to_ray(FLARE_Session session,uint64_t camera_stable_id,FLARE_Vector2 screen_pixel,FLARE_Vector3* origin,FLARE_Vector3* direction) FLARE_NOEXCEPT;

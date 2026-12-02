@@ -46,6 +46,7 @@ CMakeUserPresets.json
 
 # GitHub 首页与公开手册
 !/README.md
+!/Tools/NeuralRt/README.md
 !/Resources/Templates/**/README.md
 !/ThirdParty/LtcReference/**/*.md
 !/ThirdParty/LtcReference/README.md

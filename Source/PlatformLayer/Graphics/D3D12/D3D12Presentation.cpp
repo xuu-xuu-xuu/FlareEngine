@@ -904,7 +904,7 @@ bool RenderD3D12Frame(D3D12Presentation& presentation, const Localization& local
     }
     else {frame.depthNormals.reset();presentation.depthNormalTarget.reset();presentation.depthNormalStatistics={};}
     const bool depthNormals=frame.depthNormals&&frame.depthNormals->statistics.valid;
-    if(!PrepareD3D12RayTracing(presentation,frame,content,rasterWidth,rasterHeight,localization))
+    if(!PrepareD3D12RayTracing(presentation,frame,content,rasterWidth,rasterHeight,localization,sceneWidth,sceneHeight))
     {presentation.commandList->Close();return false;}
     D3D12FrameContent aoContent=content;
     std::optional<flare::rhi::ScreenSpaceOcclusionSettings> maskedAo;

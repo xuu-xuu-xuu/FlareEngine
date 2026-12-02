@@ -71,8 +71,8 @@ bool PrepareD3D12PostProcess(D3D12Presentation& p,D3D12FrameContext& frame,const
         };
         addBytes(candidate->exposure.histogram.Get());addBytes(candidate->exposure.exposure[0].Get());
         addBytes(candidate->exposure.exposure[1].Get());addBytes(candidate->exposure.lut.Get());
-        // ToneMap 的 t2/t3 走持久 SRV 池，与 Bloom/LDR 使用同一条副本路径。
-        if(!CheckGraphicsResult(p.srvPool->Allocate(3,candidate->exposureSrvs),text,"D3D12.DescriptorCapacityExceeded"))return false;
+        // ToneMap 的 t2/t3 与 FXAA 景深的深度 SRV 走持久 SRV 池，与 Bloom/LDR 使用同一条副本路径。
+        if(!CheckGraphicsResult(p.srvPool->Allocate(4,candidate->exposureSrvs),text,"D3D12.DescriptorCapacityExceeded"))return false;
         D3D12_SHADER_RESOURCE_VIEW_DESC exposureView{};
         exposureView.Format=DXGI_FORMAT_R32_FLOAT;exposureView.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
         exposureView.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;exposureView.Texture2D={0,1,0,0};
@@ -82,6 +82,7 @@ bool PrepareD3D12PostProcess(D3D12Presentation& p,D3D12FrameContext& frame,const
         lutView.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;lutView.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE3D;
         lutView.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;lutView.Texture3D={0,1,0};
         device->CreateShaderResourceView(candidate->exposure.lut.Get(),&lutView,candidate->exposureSrvs->Cpu(2));
+        device->CreateShaderResourceView(depthResource,&exposureView,candidate->exposureSrvs->Cpu(3));
         p.post=std::move(candidate);++p.postCreations;
     }
     frame.post=p.post;
@@ -133,15 +134,16 @@ bool PrepareD3D12PostProcess(D3D12Presentation& p,D3D12FrameContext& frame,const
     const auto a=targets.bloom[0].srv->Cpu(),b=targets.bloom[1].srv->Cpu(),ldr=targets.ldr.srv->Cpu();
     const UINT nextExposure=1-targets.exposure.exposureIndex;
     const auto exposureSrv=targets.exposureSrvs->Cpu(nextExposure),lutSrv=targets.exposureSrvs->Cpu(2);
+    const auto depthSrv=targets.exposureSrvs->Cpu(3);
     const bool taa=settings.taa&&targets.taaKernel&&!hasTransparent;
     const auto sceneColor=taa?targets.taaSrvs->Cpu(1-targets.taa.historyIndex):hdr;
-    // 每个后处理 Pass 的绑定表固定 4 槽：前两个沿用旧语义，t2/t3 只由 ToneMap 采样。
+    // 每个后处理 Pass 的绑定表固定 4 槽：前两个沿用旧语义，t2/t3 只由 ToneMap 采样；FXAA 开启 DOF 时在 t1 绑定深度。
     const D3D12_CPU_DESCRIPTOR_HANDLE sources[]{
         sceneColor,sceneColor,sceneColor,sceneColor,
         a,a,a,a,
         b,b,b,b,
         sceneColor,settings.bloom?a:sceneColor,exposureSrv,lutSrv,
-        ldr,ldr,ldr,ldr};
+        ldr,settings.dofBlur>0.0f?depthSrv:ldr,ldr,ldr};
     return CheckGraphicsResult(frame.postDescriptors.Prepare(*device.Get(),sources,4),text,"D3D12.DescriptorCapacityExceeded");
 }
 bool RecordD3D12PostProcess(D3D12Presentation& p,D3D12FrameContext& frame,const D3D12FrameContent& content,D3D12StateRecording& states,UINT backBufferIndex,const Localization& text)
@@ -151,9 +153,10 @@ bool RecordD3D12PostProcess(D3D12Presentation& p,D3D12FrameContext& frame,const 
     const auto width=targets.width,height=targets.height;
     const auto use=[&](ID3D12Resource& resource,D3D12_RESOURCE_STATES state,const char* name){return CheckGraphicsResult(states.Use(commands,resource,state,name),text,"D3D12.StateTrackingFailed");};
     const auto stamp=[&](UINT stage,bool end){if(p.timingEnabled)commands.EndQuery(frame.timestampQueries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,first+stage*2+(end?1:0));};
-    const auto fullscreen=[&](UINT pipeline,UINT table,UINT width,UINT height,D3D12_CPU_DESCRIPTOR_HANDLE rtv,flare::Vec4 options){
+    const auto fullscreen=[&](UINT pipeline,UINT table,UINT width,UINT height,D3D12_CPU_DESCRIPTOR_HANDLE rtv,flare::Vec4 options,const flare::Vec4* customParams=nullptr){
         const auto& program=*content.postPipelines[pipeline];commands.SetPipelineState(program.pipeline.Get());commands.SetGraphicsRootSignature(program.rootSignature.Get());
-        const flare::rhi::PostProcessConstants constants{{content.forward->exposure,settings.bloomThreshold,settings.bloom?settings.bloomStrength:0,settings.toneMapping?1.0f:0.0f},
+        const flare::Vec4 defaultParams{content.forward->exposure,settings.bloomThreshold,settings.bloom?settings.bloomStrength:0,settings.toneMapping?1.0f:0.0f};
+        const flare::rhi::PostProcessConstants constants{customParams?*customParams:defaultParams,
             {float(width),float(height),1.0f/float(width),1.0f/float(height)},options};commands.SetGraphicsRoot32BitConstants(0,12,&constants,0);
         ID3D12DescriptorHeap* heaps[]{frame.postDescriptors.Heap()};commands.SetDescriptorHeaps(1,heaps);commands.SetGraphicsRootDescriptorTable(1,frame.postDescriptors.Draw(table));
         commands.OMSetRenderTargets(1,&rtv,FALSE,nullptr);const D3D12_VIEWPORT viewport{0,0,float(width),float(height),0,1};const D3D12_RECT scissor{0,0,LONG(width),LONG(height)};
@@ -222,8 +225,11 @@ bool RecordD3D12PostProcess(D3D12Presentation& p,D3D12FrameContext& frame,const 
     fullscreen(2,3,width,height,targets.ldr.rtv->Cpu(),{settings.autoExposure?1.0f:0.0f,settings.lutEnabled?1.0f:0.0f,settings.vignette,settings.chromaticAberration});stamp(3,true);
     stamp(4,false);
     const auto destination=content.sceneLdr?content.sceneLdr->color.resource.Get():p.backBuffers[backBufferIndex].Get();
-    if(!use(*targets.ldr.resource.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,"FxaaInput")||!use(*destination,D3D12_RESOURCE_STATE_RENDER_TARGET,"FxaaTarget"))return false;
-    const auto output=content.sceneLdr?content.sceneLdr->srgbRtv->Cpu():targets.outputRtvs->Cpu(backBufferIndex);fullscreen(3,4,width,height,output,{settings.fxaa?1.0f:0.0f,settings.filmGrain,float(p.submittedFrames&1023u),0});stamp(4,true);
+    if(!use(*targets.ldr.resource.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,"FxaaInput")
+        ||(settings.dofBlur>0.0f&&!use(*depthResource,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,"FxaaDepth"))
+        ||!use(*destination,D3D12_RESOURCE_STATE_RENDER_TARGET,"FxaaTarget"))return false;
+    const flare::Vec4 dofParams{settings.dofFocusDistance,settings.dofFocusRange,settings.dofNearPlane,settings.dofFarPlane};
+    const auto output=content.sceneLdr?content.sceneLdr->srgbRtv->Cpu():targets.outputRtvs->Cpu(backBufferIndex);fullscreen(3,4,width,height,output,{settings.fxaa?1.0f:0.0f,settings.filmGrain,float(p.submittedFrames&1023u),settings.dofBlur},&dofParams);stamp(4,true);
     stamp(5,false);
     if(!content.overlays.empty())
     {

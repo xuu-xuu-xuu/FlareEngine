@@ -1,9 +1,57 @@
 #include "PostBindings.hlsli"
 #include "Fullscreen.hlsli"
 Texture2D<float4> inputScene:register(t0);
+Texture2D<float> sceneDepth:register(t1);
 SamplerState linearClamp:register(s0);
 float Luma(float3 color){return dot(color,float3(0.299,0.587,0.114));}
 float3 Fetch(float2 uv){return inputScene.SampleLevel(linearClamp,uv,0).rgb;}
+float LinearEyeDepth(float rawDepth)
+{
+    float n=max(postParameters.z,1e-3);
+    float f=max(postParameters.w,n+0.1);
+    return (n*f)/max(f-saturate(rawDepth)*(f-n),1e-4);
+}
+float ComputeAbsCoc(float eyeDepth)
+{
+    float focusDist=max(postParameters.x,0.05);
+    float focusRange=max(postParameters.y,0.05);
+    float excess=max(abs(eyeDepth-focusDist)-focusRange*0.22,0.0);
+    float denom=eyeDepth<focusDist?max(focusRange*0.85,0.05):max(eyeDepth*(focusRange/max(focusDist,0.20)),0.05);
+    float norm=excess/denom;
+    return saturate(norm/(1.0+norm*0.35));
+}
+float3 SampleBokehDof(float2 uv,float2 reciprocal,float dofStrength,float3 baseSrgb)
+{
+    float centerDepth=LinearEyeDepth(sceneDepth.SampleLevel(linearClamp,uv,0).r);
+    float centerCoc=ComputeAbsCoc(centerDepth);
+    float scale=max(postResolution.y/1080.0,1.0);
+    float radiusPx=centerCoc*(dofStrength*13.5*scale);
+    float3 result=baseSrgb;
+    if(radiusPx>=0.40)
+    {
+        float3 accum=DecodeSrgb(baseSrgb);
+        float weightSum=1.0;
+        const int tapCount=20;
+        [unroll] for(int i=0;i<tapCount;++i)
+        {
+            float r=sqrt((float(i)+0.5)/float(tapCount));
+            float theta=float(i)*2.39996323;
+            float2 sampleUv=saturate(uv+float2(cos(theta),sin(theta))*(r*radiusPx)*reciprocal);
+            float tapDepth=LinearEyeDepth(sceneDepth.SampleLevel(linearClamp,sampleUv,0).r);
+            float tapCoc=ComputeAbsCoc(tapDepth);
+            // 防止清晰前景边缘渗入虚化背景产生黑边光晕。
+            float fgGuard=tapDepth<centerDepth-0.08?saturate(tapCoc/max(centerCoc,1e-3)):1.0;
+            float ringAccept=smoothstep(r*0.75,r*1.05+0.15,max(tapCoc,centerCoc*0.85));
+            float3 tapLin=DecodeSrgb(Fetch(sampleUv));
+            float bokehBoost=1.0+Luma(tapLin)*2.1*centerCoc;
+            float w=fgGuard*ringAccept*bokehBoost;
+            accum+=tapLin*w;
+            weightSum+=w;
+        }
+        result=EncodeSrgb(accum/max(weightSum,1e-4));
+    }
+    return result;
+}
 float GrainHash(uint2 p,uint seed)
 {
     uint n=(p.x*1597334677u)^(p.y*3812015801u)^(seed*2798796415u);
@@ -29,6 +77,8 @@ float4 PSMain(float4 position:SV_POSITION):SV_TARGET
             float luma=Luma(b);filtered=luma<minimum||luma>maximum?a:b;
         }
     }
+    // postOptions.w：基于深度缓冲与薄透镜弥散圆（CoC）的线性空间 20-tap Vogel 螺旋散景景深（DOF）。
+    if(postOptions.w>1e-5)filtered=SampleBokehDof(uv,reciprocal,postOptions.w,filtered);
     // postOptions.y：分辨率/SSAA 自适应 35mm 卤化银胶片颗粒（含柔和有机乳剂团块与微弱三层感光色偏，避免超采样下采样抵消）。
     if(postOptions.y>1e-5)
     {

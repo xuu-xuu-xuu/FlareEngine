@@ -1,4 +1,5 @@
 #include "D3D12RayTracing.h"
+#include "D3D12RayTracingNeural.h"
 #include "D3D12AmbientOcclusion.h"
 #include "D3D12Context.h"
 #include "D3D12Memory.h"
@@ -30,25 +31,33 @@ namespace
 {
 using Json = nlohmann::json;
 
-constexpr char RtArtifactMagic[8]{'S', 'E', 'R', 'T', '1', '\0', '\0', '\0'};
+constexpr char RtArtifactMagic[8]{'S', 'E', 'R', 'T', '2', '\0', '\0', '\0'};
 constexpr UINT MaxUniqueRtMeshes = 64;
 constexpr UINT MaxRtInstances = 4096;
-constexpr UINT PassSrvCount = 10; // t2..t11
-constexpr UINT PassUavCount = 4;  // u0..u3
+constexpr UINT PassSrvCount = 13; // t2..t14
+constexpr UINT PassUavCount = 5;  // u0..u4
 constexpr UINT PassStride = PassSrvCount + PassUavCount;
 constexpr UINT MeshTableCount = MaxUniqueRtMeshes * 3; // 64 VB + 64 IB + 64 Albedo
-constexpr UINT TotalPassCount = 10;                    // 5 visibility + 5 indirect
+constexpr UINT TotalPassCount = 11;                    // 5 visibility + 5 indirect + 1 clear cache
 constexpr UINT CompositeSrvBase = MeshTableCount + TotalPassCount * PassStride;
 constexpr UINT TotalHeapDescriptors = CompositeSrvBase + PassSrvCount;
+constexpr UINT RtTimestampCount = 7;
+constexpr UINT RadianceCacheCells = 65536;
+constexpr UINT64 RadianceCacheBytes = UINT64(RadianceCacheCells) * 16ull;
 constexpr std::size_t MaxShaderFileBytes = 16 * 1024 * 1024;
 
-constexpr const wchar_t* ComputeEntryNames[6]{
+#if defined(FLARE_ENABLE_RT_DATASET_CAPTURE)
+D3D12RayTracingDatasetCapture* gDatasetCapture = nullptr;
+#endif
+
+constexpr const wchar_t* ComputeEntryNames[7]{
     L"CSTraceVisibility",
     L"CSTemporalVisibility",
     L"CSATrousVisibility",
     L"CSTraceIndirect",
     L"CSTemporalIndirect",
-    L"CSATrousIndirect"};
+    L"CSATrousIndirect",
+    L"CSClearRadianceCache"};
 
 enum ComputeStage : UINT
 {
@@ -57,7 +66,8 @@ enum ComputeStage : UINT
     StageATrousVis = 2,
     StageTraceIndirect = 3,
     StageTemporalIndirect = 4,
-    StageATrousIndirect = 5
+    StageATrousIndirect = 5,
+    StageClearCache = 6
 };
 
 UINT64 AlignUp(UINT64 value, UINT64 alignment) noexcept
@@ -268,7 +278,7 @@ struct RtDxcSession
 
 struct RtShaderBundle
 {
-    std::array<std::vector<std::uint8_t>, 6> computeBlobs;
+    std::array<std::vector<std::uint8_t>, 7> computeBlobs;
     std::vector<std::uint8_t> vsComposite;
     std::vector<std::uint8_t> psComposite;
 };
@@ -278,7 +288,7 @@ Json MakeRtShaderIdentity(std::span<const std::uint8_t> sourceBytes)
     const auto sha = flare::Sha256(sourceBytes);
     if (sha.empty()) return {};
     return {
-        {"schema", 1},
+        {"schema", 2},
         {"kind", "dxr11-hybrid-rt"},
         {"constants_bytes", sizeof(D3D12RayTracingConstants)},
         {"instance_bytes", sizeof(D3D12RayTracingInstanceData)},
@@ -320,7 +330,7 @@ bool ReadRtShaderArtifact(const fs::path& artifactPath, const Json& expectedIden
     }
     const UINT jsonLen = ReadU32(bytes.data() + 8);
     const UINT blobCount = ReadU32(bytes.data() + 12);
-    if (jsonLen == 0 || jsonLen > 65536 || blobCount != 8 || 16ull + jsonLen > bytes.size())
+    if (jsonLen == 0 || jsonLen > 65536 || blobCount != 9 || 16ull + jsonLen > bytes.size())
         return false;
 
     try
@@ -328,14 +338,15 @@ bool ReadRtShaderArtifact(const fs::path& artifactPath, const Json& expectedIden
         const auto meta = Json::parse(bytes.begin() + 16, bytes.begin() + 16 + jsonLen);
         if (meta.at("identity") != expectedIdentity) return false;
         const auto& hashes = meta.at("blob_sha256");
-        if (!hashes.is_array() || hashes.size() != 8) return false;
+        if (!hashes.is_array() || hashes.size() != 9) return false;
 
         std::size_t cursor = 16u + jsonLen;
-        std::vector<std::uint8_t>* targets[8]{
+        std::vector<std::uint8_t>* targets[9]{
             &outBundle.computeBlobs[0], &outBundle.computeBlobs[1], &outBundle.computeBlobs[2],
             &outBundle.computeBlobs[3], &outBundle.computeBlobs[4], &outBundle.computeBlobs[5],
+            &outBundle.computeBlobs[6],
             &outBundle.vsComposite, &outBundle.psComposite};
-        for (std::size_t i = 0; i < 8; ++i)
+        for (std::size_t i = 0; i < 9; ++i)
         {
             if (cursor + 4 > bytes.size()) return false;
             const UINT len = ReadU32(bytes.data() + cursor);
@@ -425,6 +436,11 @@ struct FrameSlotResources
     UINT64 tlasCapacity = 0;
     ComPtr<ID3D12DescriptorHeap> descriptors;
     UINT descriptorIncrement = 0;
+    ComPtr<ID3D12QueryHeap> timestampHeap;
+    ComPtr<ID3D12Resource> timestampReadback;
+    UINT64 timestampFence = 0;
+    bool timestampHadVis = false;
+    bool timestampHadIndirect = false;
     std::vector<PendingBlasBuild> pendingBlasBuilds;
     std::vector<UniqueMeshBinding> uniqueMeshes;
     std::vector<ComPtr<ID3D12Resource>> frameLeases;
@@ -438,7 +454,7 @@ struct D3D12RayTracingSystem
     ComPtr<ID3D12Device5> device5;
     ComPtr<ID3D12RootSignature> computeRoot;
     ComPtr<ID3D12RootSignature> compositeRoot;
-    std::array<ComPtr<ID3D12PipelineState>, 6> computePipelines;
+    std::array<ComPtr<ID3D12PipelineState>, 7> computePipelines;
     ComPtr<ID3D12PipelineState> compositePipeline;
 
     std::unordered_map<BlasKey, BlasEntry, BlasKeyHash> blasCache;
@@ -447,6 +463,10 @@ struct D3D12RayTracingSystem
     UINT64 scratchCapacity = 0;
     std::array<FrameSlotResources, D3D12Presentation::frameCount> slots;
     std::shared_ptr<D3D12RayTracingTargets> targets;
+    std::shared_ptr<D3D12RayTracingNeuralSystem> neural;
+    UINT64 timestampFrequency = 0;
+    double lastTraceVisMs = 0.0, lastDenoiseVisMs = 0.0;
+    double lastTraceIndirectMs = 0.0, lastDenoiseIndirectMs = 0.0, lastCompositeMs = 0.0;
     bool initialized = false;
     bool initFailed = false;
 
@@ -533,7 +553,7 @@ struct D3D12RayTracingSystem
             return false;
         }
 
-        for (std::size_t i = 0; i < 6; ++i)
+        for (std::size_t i = 0; i < 7; ++i)
         {
             D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
             psoDesc.pRootSignature = computeRoot.Get();
@@ -600,9 +620,10 @@ bool WriteD3D12RayTracingShaders(const fs::path& sourcePath, const fs::path& out
     if (identity.is_null() || !CompileRtShaderBundle(sourcePath, sourceBytes, bundle, text))
         return false;
 
-    const std::vector<std::uint8_t>* blobs[8]{
+    const std::vector<std::uint8_t>* blobs[9]{
         &bundle.computeBlobs[0], &bundle.computeBlobs[1], &bundle.computeBlobs[2],
         &bundle.computeBlobs[3], &bundle.computeBlobs[4], &bundle.computeBlobs[5],
+        &bundle.computeBlobs[6],
         &bundle.vsComposite, &bundle.psComposite};
     Json hashes = Json::array();
     for (const auto* b : blobs) hashes.push_back(flare::Sha256(*b));
@@ -610,7 +631,7 @@ bool WriteD3D12RayTracingShaders(const fs::path& sourcePath, const fs::path& out
 
     std::vector<std::uint8_t> payload(RtArtifactMagic, RtArtifactMagic + sizeof(RtArtifactMagic));
     AppendU32(payload, static_cast<UINT>(metaText.size()));
-    AppendU32(payload, 8u);
+    AppendU32(payload, 9u);
     payload.insert(payload.end(), metaText.begin(), metaText.end());
     for (const auto* b : blobs)
     {
@@ -637,7 +658,8 @@ bool ValidD3D12RayTracingSettings(const rhi::RayTracingSettings& s)
         || !inRange(s.sunAngularRadius, 0.f, 0.2f)
         || !inRange(s.normalBias, 0.0005f, 0.5f)
         || !inRange(s.maxRoughness, 0.05f, 1.f)
-        || !inRange(s.historyBlendWeight, 0.f, 0.98f))
+        || !inRange(s.historyBlendWeight, 0.f, 0.98f)
+        || static_cast<std::uint32_t>(s.denoiser) > 2u)
     {
         return false;
     }
@@ -690,23 +712,36 @@ void ResetD3D12RayTracingTargets(D3D12Presentation& presentation)
     if (!presentation.rayTracing) return;
     presentation.rayTracing->targets.reset();
     presentation.rayTracing->retiringResources.clear();
+    presentation.rayTracing->lastTraceVisMs = 0.0;
+    presentation.rayTracing->lastDenoiseVisMs = 0.0;
+    presentation.rayTracing->lastTraceIndirectMs = 0.0;
+    presentation.rayTracing->lastDenoiseIndirectMs = 0.0;
+    presentation.rayTracing->lastCompositeMs = 0.0;
     for (auto& slot : presentation.rayTracing->slots)
     {
         slot.pendingBlasBuilds.clear();
         slot.uniqueMeshes.clear();
         slot.frameLeases.clear();
         slot.requiredScratchBytes = 0;
+        slot.timestampFence = 0;
+        slot.timestampHadVis = false;
+        slot.timestampHadIndirect = false;
     }
 }
 
 namespace
 {
-bool EnsureRayTracingTargets(D3D12Presentation& p, ID3D12Device& device, UINT width, UINT height,
+bool EnsureRayTracingTargets(D3D12Presentation& p, ID3D12Device& device,
+    UINT width, UINT height, UINT visW, UINT visH,
     std::shared_ptr<D3D12RayTracingTargets>& output, const Localization& text)
 {
-    const UINT halfW = (std::max)(1u, (width + 1u) / 2u);
-    const UINT halfH = (std::max)(1u, (height + 1u) / 2u);
+    visW = (visW > 0 && visW <= width) ? visW : width;
+    visH = (visH > 0 && visH <= height) ? visH : height;
+    const UINT visScale = (visW < width && width >= visW * 2u) ? (width / visW) : 1u;
+    const UINT halfW = (std::max)(1u, (visW + 1u) / 2u);
+    const UINT halfH = (std::max)(1u, (visH + 1u) / 2u);
     if (output && output->width == width && output->height == height
+        && output->visWidth == visW && output->visHeight == visH
         && output->halfWidth == halfW && output->halfHeight == halfH)
     {
         return true;
@@ -715,6 +750,9 @@ bool EnsureRayTracingTargets(D3D12Presentation& p, ID3D12Device& device, UINT wi
     auto next = std::make_shared<D3D12RayTracingTargets>();
     next->width = width;
     next->height = height;
+    next->visWidth = visW;
+    next->visHeight = visH;
+    next->visScale = visScale;
     next->halfWidth = halfW;
     next->halfHeight = halfH;
 
@@ -740,20 +778,24 @@ bool EnsureRayTracingTargets(D3D12Presentation& p, ID3D12Device& device, UINT wi
 
     constexpr auto uavFlag = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (!makeTex(width, height, DXGI_FORMAT_R16G16_FLOAT, uavFlag, next->visibility, "RT.Visibility")
-        || !makeTex(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->visRaw, "RT.VisRaw")
-        || !makeTex(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->visScratch, "RT.VisScratch")
-        || !makeTex(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->visHistory[0], "RT.VisHistoryA")
-        || !makeTex(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->visHistory[1], "RT.VisHistoryB")
-        || !makeTex(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->visMoments[0], "RT.VisMomentsA")
-        || !makeTex(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->visMoments[1], "RT.VisMomentsB")
+        || !makeTex(visW, visH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->visRaw, "RT.VisRaw")
+        || !makeTex(visW, visH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->visScratch, "RT.VisScratch")
+        || !makeTex(visW, visH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->visHistory[0], "RT.VisHistoryA")
+        || !makeTex(visW, visH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->visHistory[1], "RT.VisHistoryB")
+        || !makeTex(visW, visH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->visMoments[0], "RT.VisMomentsA")
+        || !makeTex(visW, visH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->visMoments[1], "RT.VisMomentsB")
         || !makeTex(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, next->sourceHdr, "RT.SourceHDR")
         || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->specRaw, "RT.SpecRaw")
         || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->giRaw, "RT.GiRaw")
-        || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->indirectMoments, "RT.IndirectMoments")
+        || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16_FLOAT, uavFlag, next->hitDistRaw, "RT.HitDistRaw")
+        || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->indirectMoments[0], "RT.IndirectMomentsA")
+        || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->indirectMoments[1], "RT.IndirectMomentsB")
         || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->specHistory[0], "RT.SpecHistoryA")
         || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->specHistory[1], "RT.SpecHistoryB")
         || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->giHistory[0], "RT.GiHistoryA")
         || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->giHistory[1], "RT.GiHistoryB")
+        || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16_FLOAT, uavFlag, next->hitDistHistory[0], "RT.HitDistHistoryA")
+        || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16_FLOAT, uavFlag, next->hitDistHistory[1], "RT.HitDistHistoryB")
         || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->specPing[0], "RT.SpecPingA")
         || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->specPing[1], "RT.SpecPingB")
         || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->giPing[0], "RT.GiPingA")
@@ -761,6 +803,23 @@ bool EnsureRayTracingTargets(D3D12Presentation& p, ID3D12Device& device, UINT wi
     {
         return false;
     }
+
+    D3D12_RESOURCE_DESC cacheDesc{};
+    cacheDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    cacheDesc.Width = RadianceCacheBytes;
+    cacheDesc.Height = cacheDesc.DepthOrArraySize = cacheDesc.MipLevels = 1;
+    cacheDesc.Format = DXGI_FORMAT_UNKNOWN;
+    cacheDesc.SampleDesc = {1, 0};
+    cacheDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    cacheDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (!CheckGraphicsResult(p.memory->Create(cacheDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+        next->radianceCache, "RT.RadianceCache"), text, "D3D12.PostTargetsFailed"))
+    {
+        return false;
+    }
+    if (const auto alloc = p.memory->Allocation(*next->radianceCache.Get()))
+        next->allocatedBytes += alloc->bytes;
+    next->radianceCacheNeedsClear = true;
 
     if (!CheckGraphicsResult(p.srvPool->Allocate(1, next->visibilityGraphicsSrv),
         text, "D3D12.DescriptorCapacityExceeded"))
@@ -843,7 +902,8 @@ bool EnsureScratchBuffer(D3D12Presentation& p, UINT64 minBytes, ComPtr<ID3D12Res
 
 bool PrepareD3D12RayTracing(D3D12Presentation& p,
     D3D12FrameContext& frame, const D3D12FrameContent& content,
-    UINT width, UINT height, const Localization& text)
+    UINT width, UINT height, const Localization& text,
+    UINT sceneWidth, UINT sceneHeight)
 {
     frame.rayTracing.reset();
     p.rayTracingStatistics = {};
@@ -917,6 +977,69 @@ bool PrepareD3D12RayTracing(D3D12Presentation& p,
 
     const UINT slotIdx = p.frameCursor % D3D12Presentation::frameCount;
     auto& slot = sys.slots[slotIdx];
+    if (sys.timestampFrequency == 0 && p.queue)
+        p.queue->GetTimestampFrequency(&sys.timestampFrequency);
+    if (slot.timestampFence > 0 && completedFence >= slot.timestampFence && slot.timestampReadback && sys.timestampFrequency > 0)
+    {
+        void* mapped = nullptr;
+        const D3D12_RANGE readRange{0, sizeof(UINT64) * RtTimestampCount};
+        if (SUCCEEDED(slot.timestampReadback->Map(0, &readRange, &mapped)) && mapped)
+        {
+            std::array<UINT64, RtTimestampCount> ticks{};
+            std::memcpy(ticks.data(), mapped, sizeof(ticks));
+            const D3D12_RANGE noWrite{0, 0};
+            slot.timestampReadback->Unmap(0, &noWrite);
+            const double scale = 1000.0 / double(sys.timestampFrequency);
+            if (slot.timestampHadVis && ticks[2] >= ticks[1] && ticks[1] >= ticks[0])
+            {
+                sys.lastTraceVisMs = double(ticks[1] - ticks[0]) * scale;
+                sys.lastDenoiseVisMs = double(ticks[2] - ticks[1]) * scale;
+            }
+            else if (!slot.timestampHadVis)
+            {
+                sys.lastTraceVisMs = 0.0;
+                sys.lastDenoiseVisMs = 0.0;
+            }
+            if (slot.timestampHadIndirect && ticks[6] >= ticks[5] && ticks[5] >= ticks[4] && ticks[4] >= ticks[3])
+            {
+                sys.lastTraceIndirectMs = double(ticks[4] - ticks[3]) * scale;
+                sys.lastDenoiseIndirectMs = double(ticks[5] - ticks[4]) * scale;
+                sys.lastCompositeMs = double(ticks[6] - ticks[5]) * scale;
+            }
+            else if (!slot.timestampHadIndirect)
+            {
+                sys.lastTraceIndirectMs = 0.0;
+                sys.lastDenoiseIndirectMs = 0.0;
+                sys.lastCompositeMs = 0.0;
+            }
+        }
+        slot.timestampFence = 0;
+        slot.timestampHadVis = false;
+        slot.timestampHadIndirect = false;
+    }
+    if (!slot.timestampHeap)
+    {
+        D3D12_QUERY_HEAP_DESC qh{};
+        qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+        qh.Count = RtTimestampCount;
+        if (SUCCEEDED(device->CreateQueryHeap(&qh, IID_PPV_ARGS(slot.timestampHeap.GetAddressOf()))))
+        {
+            D3D12_HEAP_PROPERTIES rbHeap{};
+            rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+            rbHeap.CreationNodeMask = rbHeap.VisibleNodeMask = 1;
+            D3D12_RESOURCE_DESC rbDesc{};
+            rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            rbDesc.Width = sizeof(UINT64) * RtTimestampCount;
+            rbDesc.Height = rbDesc.DepthOrArraySize = rbDesc.MipLevels = 1;
+            rbDesc.SampleDesc = {1, 0};
+            rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            if (FAILED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
+                D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(slot.timestampReadback.GetAddressOf()))))
+            {
+                slot.timestampHeap.Reset();
+            }
+        }
+    }
     slot.pendingBlasBuilds.clear();
     slot.uniqueMeshes.clear();
     slot.frameLeases.clear();
@@ -1252,7 +1375,9 @@ bool PrepareD3D12RayTracing(D3D12Presentation& p,
         return failToRaster(rhi::RayTracingFallback::ResourceFailure);
     }
 
-    if (!EnsureRayTracingTargets(p, *device.Get(), width, height, sys.targets, text))
+    const UINT visTargetW = (sceneWidth > 0 && sceneWidth <= width) ? sceneWidth : width;
+    const UINT visTargetH = (sceneHeight > 0 && sceneHeight <= height) ? sceneHeight : height;
+    if (!EnsureRayTracingTargets(p, *device.Get(), width, height, visTargetW, visTargetH, sys.targets, text))
     {
         return failToRaster(rhi::RayTracingFallback::ResourceFailure);
     }
@@ -1299,6 +1424,8 @@ bool PrepareD3D12RayTracing(D3D12Presentation& p,
     if (!invView || !invProj)
         return failToRaster(rhi::RayTracingFallback::ResourceFailure);
 
+    const UINT visW = sys.targets->visWidth;
+    const UINT visH = sys.targets->visHeight;
     const UINT halfW = sys.targets->halfWidth;
     const UINT halfH = sys.targets->halfHeight;
 
@@ -1312,6 +1439,19 @@ bool PrepareD3D12RayTracing(D3D12Presentation& p,
         && sys.targets->indirectLastSubmission == p.submittedFrames
         && sys.targets->indirectSceneToken == rt.sceneToken;
     const UINT historyMask = (visHistoryValid ? 1u : 0u) | (indirectHistoryValid ? 2u : 0u);
+    if (sys.targets->indirectSceneToken != rt.sceneToken)
+        sys.targets->radianceCacheNeedsClear = true;
+
+    std::uint32_t captureFlags = 0u;
+#if defined(FLARE_ENABLE_RT_DATASET_CAPTURE)
+    if (gDatasetCapture)
+    {
+        if (gDatasetCapture->lockSubpixelPhase)
+            captureFlags |= 1u | ((gDatasetCapture->lockedPhase & 3u) << 2u);
+        if (gDatasetCapture->disableCacheWrite)
+            captureFlags |= 2u;
+    }
+#endif
 
     D3D12RayTracingConstants cb{};
     cb.viewFromWorld = rt.view;
@@ -1321,6 +1461,7 @@ bool PrepareD3D12RayTracing(D3D12Presentation& p,
     cb.previousClipFromWorld = baseHistoryOk ? rt.previousClipFromWorld : flare::Mat4::Identity();
     cb.viewport = {float(width), float(height), 1.f / float(width), 1.f / float(height)};
     cb.halfViewport = {float(halfW), float(halfH), 1.f / float(halfW), 1.f / float(halfH)};
+    cb.visViewport = {float(visW), float(visH), 1.f / float(visW), 1.f / float(visH)};
     const flare::Vec3 sunDir = flare::Normalize(lighting.directionToLight);
     cb.sunDirection = {sunDir.x, sunDir.y, sunDir.z, lighting.directionalEnabled ? 1.f : 0.f};
     cb.sunRadiance = {lighting.directionalRadiance.x, lighting.directionalRadiance.y,
@@ -1355,6 +1496,11 @@ bool PrepareD3D12RayTracing(D3D12Presentation& p,
     cb.flags = {rt.frameIndex, shadowsActive ? 1u : 0u, aoActive ? 1u : 0u, ptCount};
     const std::uint32_t localCount = static_cast<std::uint32_t>((std::min)(lighting.localLights.size(), std::size_t{8}));
     cb.indirectFlags = {reflActive ? 1u : 0u, giActive ? 1u : 0u, candidate->instanceCount, localCount};
+    cb.extraFlags = {
+        static_cast<std::uint32_t>(rt.denoiser),
+        captureFlags,
+        sys.targets->visScale,
+        static_cast<std::uint32_t>(p.submittedFrames & 0xFFFFFFFFull)};
 
     for (std::uint32_t i = 0; i < ptCount; ++i)
     {
@@ -1392,7 +1538,27 @@ bool PrepareD3D12RayTracing(D3D12Presentation& p,
     stats.uniqueMeshes = candidate->uniqueMeshCount;
     stats.accelerationBytes = totalBlasBytes + slot.tlasCapacity;
     stats.scratchBytes = sys.scratchCapacity;
+    const bool neuralRequested = (rt.denoiser == rhi::RayTracingDenoiser::Neural)
+        && (candidate->indirectValid || candidate->visibilityValid);
+    bool neuralActive = false;
+    if (neuralRequested)
+    {
+        if (PrepareD3D12RayTracingNeural(p, sys.neural, *sys.targets, text))
+            neuralActive = candidate->indirectValid || HasD3D12RayTracingNeuralVisibility(sys.neural);
+    }
+    else
+    {
+        ReleaseD3D12RayTracingNeural(*sys.targets);
+    }
+
     stats.denoiserBytes = sys.targets->allocatedBytes;
+    stats.neuralRequested = neuralRequested;
+    stats.neuralActive = neuralActive;
+    stats.traceVisMs = sys.lastTraceVisMs;
+    stats.denoiseVisMs = sys.lastDenoiseVisMs;
+    stats.traceIndirectMs = sys.lastTraceIndirectMs;
+    stats.denoiseIndirectMs = sys.lastDenoiseIndirectMs;
+    stats.compositeMs = sys.lastCompositeMs;
 
     candidate->statistics = stats;
     p.rayTracingStatistics = stats;
@@ -1461,8 +1627,14 @@ void ClearPassExtraSlots(ID3D12Device& device, D3D12_CPU_DESCRIPTOR_HANDLE passC
     nullSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     nullSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     nullSrv.Texture2D.MipLevels = 1;
-    for (UINT i = 6; i < PassSrvCount; ++i)
+    for (UINT i = 6; i < 10; ++i)
         device.CreateShaderResourceView(nullptr, &nullSrv, cpuAt(i));
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv2 = nullSrv;
+    nullSrv2.Format = DXGI_FORMAT_R16G16_FLOAT;
+    for (UINT i = 10; i < 12; ++i)
+        device.CreateShaderResourceView(nullptr, &nullSrv2, cpuAt(i));
+    device.CreateShaderResourceView(nullptr, &nullSrv, cpuAt(12)); // t14 rtInputE (RGBA16F)
 
     if (includeUavs)
     {
@@ -1476,9 +1648,448 @@ void ClearPassExtraSlots(ID3D12Device& device, D3D12_CPU_DESCRIPTOR_HANDLE passC
         nullUav2.Format = DXGI_FORMAT_R16G16_FLOAT;
         nullUav2.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
         device.CreateUnorderedAccessView(nullptr, nullptr, &nullUav2, cpuAt(PassSrvCount + 3));
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC nullRawBuf{};
+        nullRawBuf.Format = DXGI_FORMAT_R32_TYPELESS;
+        nullRawBuf.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        nullRawBuf.Buffer.NumElements = 1;
+        nullRawBuf.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        device.CreateUnorderedAccessView(nullptr, nullptr, &nullRawBuf, cpuAt(PassSrvCount + 4));
     }
 }
+
+#if defined(FLARE_ENABLE_RT_DATASET_CAPTURE)
+// 离线采集专用暂存读回状态（仅本地开发工具构建启用，正式发行版完全剔除）。
+struct DatasetReadbackSlot
+{
+    ComPtr<ID3D12Resource> buffer;
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 totalBytes = 0;
+    UINT width = 0, height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+};
+
+struct DatasetReadbackState
+{
+    DatasetReadbackSlot rawSpec, rawGi, rawHit;
+    DatasetReadbackSlot histSpec, histGi, histHit, moments;
+    DatasetReadbackSlot svgfSpec, svgfGi;
+    DatasetReadbackSlot fullNormal, fullMaterial;
+    flare::Mat4 viewFromWorld{};
+    flare::Mat4 viewFromClip{};
+    flare::Mat4 worldFromView{};
+    flare::Mat4 previousClipFromWorld{};
+    UINT fullW = 0, fullH = 0, halfW = 0, halfH = 0;
+    UINT frameIndex = 0, captureFlags = 0;
+    bool hasPending = false;
+    bool rawOnly = false;
+
+    DatasetReadbackSlot visRaw, visHist, visMom, visSvgf;
+    flare::Mat4 visViewFromWorld{};
+    UINT visW = 0, visH = 0;
+    bool hasPendingVis = false;
+    bool visRawOnly = false;
+} gDatasetReadback;
+
+float HalfToFloat(std::uint16_t h) noexcept
+{
+    const std::uint32_t s = (std::uint32_t(h) & 0x8000u) << 16;
+    const std::uint32_t e = (std::uint32_t(h) >> 10) & 0x1Fu;
+    const std::uint32_t m = std::uint32_t(h) & 0x03FFu;
+    std::uint32_t bits = 0;
+    if (e == 0)
+    {
+        if (m == 0) bits = s;
+        else
+        {
+            std::uint32_t mant = m;
+            std::uint32_t exp = 127u - 14u;
+            while ((mant & 0x0400u) == 0) { mant <<= 1; --exp; }
+            bits = s | (exp << 23) | ((mant & 0x03FFu) << 13);
+        }
+    }
+    else if (e == 31)
+    {
+        bits = s | 0x7F800000u | (m << 13);
+    }
+    else
+    {
+        bits = s | ((e + (127u - 15u)) << 23) | (m << 13);
+    }
+    float out = 0.f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return std::isfinite(out) ? out : 0.f;
+}
+
+bool RecordTextureReadback(ID3D12Device& device, ID3D12GraphicsCommandList& cmd,
+    D3D12StateRecording& states, ID3D12Resource& src, DatasetReadbackSlot& slot,
+    const Localization& text)
+{
+    const auto desc = src.GetDesc();
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    UINT numRows = 0;
+    UINT64 rowBytes = 0, totalBytes = 0;
+    device.GetCopyableFootprints(&desc, 0, 1, 0, &fp, &numRows, &rowBytes, &totalBytes);
+    if (!slot.buffer || slot.totalBytes < totalBytes || slot.width != UINT(desc.Width)
+        || slot.height != desc.Height || slot.format != desc.Format)
+    {
+        slot.buffer.Reset();
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_READBACK;
+        hp.CreationNodeMask = hp.VisibleNodeMask = 1;
+        D3D12_RESOURCE_DESC bd{};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = totalBytes;
+        bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
+        bd.SampleDesc = {1, 0};
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        if (FAILED(device.CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(slot.buffer.GetAddressOf()))))
+        {
+            return false;
+        }
+        slot.totalBytes = totalBytes;
+        slot.width = UINT(desc.Width);
+        slot.height = desc.Height;
+        slot.format = desc.Format;
+    }
+    slot.footprint = fp;
+    if (!CheckGraphicsResult(states.Use(cmd, src, D3D12_RESOURCE_STATE_COPY_SOURCE, "RT.DatasetCopy"),
+        text, "D3D12.StateTrackingFailed"))
+    {
+        return false;
+    }
+    D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+    dstLoc.pResource = slot.buffer.Get();
+    dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dstLoc.PlacedFootprint = fp;
+    D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+    srcLoc.pResource = &src;
+    srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    cmd.CopyTextureRegion(&dstLoc, 0, 0, 0, &srcLoc, nullptr);
+    return true;
+}
+
+bool MapReadbackHalf(const DatasetReadbackSlot& slot, UINT channels, std::vector<float>& out)
+{
+    if (!slot.buffer) return false;
+    void* mapped = nullptr;
+    const D3D12_RANGE range{0, static_cast<SIZE_T>(slot.totalBytes)};
+    if (FAILED(slot.buffer->Map(0, &range, &mapped)) || !mapped) return false;
+    out.resize(std::size_t(slot.width) * slot.height * channels);
+    const auto* base = static_cast<const std::uint8_t*>(mapped);
+    for (UINT y = 0; y < slot.height; ++y)
+    {
+        const auto* row = reinterpret_cast<const std::uint16_t*>(base + std::size_t(y) * slot.footprint.Footprint.RowPitch);
+        for (UINT x = 0; x < slot.width; ++x)
+        {
+            const std::size_t dstIdx = (std::size_t(y) * slot.width + x) * channels;
+            for (UINT c = 0; c < channels; ++c)
+                out[dstIdx + c] = HalfToFloat(row[std::size_t(x) * channels + c]);
+        }
+    }
+    const D3D12_RANGE noWrite{0, 0};
+    slot.buffer->Unmap(0, &noWrite);
+    return true;
+}
+#endif
 } // namespace
+
+#if defined(FLARE_ENABLE_RT_DATASET_CAPTURE)
+void SetD3D12RayTracingDatasetCapture(D3D12RayTracingDatasetCapture* capture) noexcept
+{
+    gDatasetCapture = capture;
+    if (!capture)
+    {
+        gDatasetReadback = {};
+    }
+}
+
+bool FlushD3D12RayTracingDatasetCapture()
+{
+    if (!gDatasetCapture || (!gDatasetReadback.hasPending && !gDatasetReadback.hasPendingVis)) return false;
+    auto& cap = *gDatasetCapture;
+    bool anyOk = true;
+
+    if (gDatasetReadback.hasPendingVis)
+    {
+        const UINT vw = gDatasetReadback.visW;
+        const UINT vh = gDatasetReadback.visH;
+        const std::size_t vCount = std::size_t(vw) * vh;
+        cap.visWidth = vw;
+        cap.visHeight = vh;
+
+        std::vector<float> vRaw4;
+        if (!MapReadbackHalf(gDatasetReadback.visRaw, 4, vRaw4))
+        {
+            gDatasetReadback.hasPendingVis = false;
+            return false;
+        }
+        cap.visRawAo.resize(vCount);
+        cap.visRawSh.resize(vCount);
+        for (std::size_t i = 0; i < vCount; ++i)
+        {
+            cap.visRawAo[i] = vRaw4[i * 4 + 0];
+            cap.visRawSh[i] = vRaw4[i * 4 + 1];
+        }
+
+        if (!gDatasetReadback.visRawOnly)
+        {
+            std::vector<float> vHist4, vMom4, vSvgf4;
+            if (!MapReadbackHalf(gDatasetReadback.visHist, 4, vHist4)
+                || !MapReadbackHalf(gDatasetReadback.visMom, 4, vMom4)
+                || !MapReadbackHalf(gDatasetReadback.visSvgf, 4, vSvgf4))
+            {
+                gDatasetReadback.hasPendingVis = false;
+                return false;
+            }
+            cap.visHist4.resize(4 * vCount);
+            cap.visMom4.resize(4 * vCount);
+            cap.visSvgfAo.resize(vCount);
+            cap.visSvgfSh.resize(vCount);
+            for (std::size_t i = 0; i < vCount; ++i)
+            {
+                for (int c = 0; c < 4; ++c)
+                {
+                    cap.visHist4[std::size_t(c) * vCount + i] = vHist4[i * 4 + c];
+                    cap.visMom4[std::size_t(c) * vCount + i] = vMom4[i * 4 + c];
+                }
+                cap.visSvgfAo[i] = vSvgf4[i * 4 + 0];
+                cap.visSvgfSh[i] = vSvgf4[i * 4 + 1];
+            }
+
+            // 按与 RayTracingNeural.hlsl GatherVisQuarter8 完全一致的 4x4 有效汇聚生成 x8_quarter
+            const UINT halfW = (std::max)(1u, (vw + 1u) / 2u);
+            const UINT halfH = (std::max)(1u, (vh + 1u) / 2u);
+            const UINT qw = (((halfW + 1u) / 2u) + 1u) & ~1u;
+            const UINT qh = (((halfH + 1u) / 2u) + 1u) & ~1u;
+            const std::size_t qCount = std::size_t(qw) * qh;
+            cap.visQuarterW = qw;
+            cap.visQuarterH = qh;
+            cap.visX8Quarter.assign(8 * qCount, 0.f);
+
+            const auto& vfw = gDatasetReadback.visViewFromWorld;
+            for (UINT qy = 0; qy < qh; ++qy)
+            {
+                for (UINT qx = 0; qx < qw; ++qx)
+                {
+                    float aoSum = 0.f, shSum = 0.f, stdSum = 0.f, penMax = 0.f, lenSum = 0.f, wCnt = 0.f;
+                    float nxSum = 0.f, nySum = 0.f, nzSum = 0.f;
+                    for (int oy = 0; oy < 4; ++oy)
+                    {
+                        for (int ox = 0; ox < 4; ++ox)
+                        {
+                            const UINT vx = (std::min)(qx * 4u + UINT(ox), vw - 1u);
+                            const UINT vy = (std::min)(qy * 4u + UINT(oy), vh - 1u);
+                            const std::size_t vi = std::size_t(vy) * vw + vx;
+                            if (vHist4[vi * 4 + 2] <= 0.f) continue;
+                            aoSum += vHist4[vi * 4 + 0];
+                            shSum += vHist4[vi * 4 + 1];
+                            stdSum += std::sqrt((std::max)(0.f, vMom4[vi * 4 + 0]));
+                            penMax = (std::max)(penMax, vMom4[vi * 4 + 1]);
+                            lenSum += vHist4[vi * 4 + 3];
+                            float nx = vMom4[vi * 4 + 2], ny = vMom4[vi * 4 + 3];
+                            float nz = 1.f - std::abs(nx) - std::abs(ny);
+                            if (nz < 0.f)
+                            {
+                                const float oxn = (1.f - std::abs(ny)) * (nx < 0.f ? -1.f : 1.f);
+                                const float oyn = (1.f - std::abs(nx)) * (ny < 0.f ? -1.f : 1.f);
+                                nx = oxn; ny = oyn;
+                            }
+                            const float nLen = std::sqrt(nx * nx + ny * ny + nz * nz);
+                            if (nLen > 1e-6f) { nx /= nLen; ny /= nLen; nz /= nLen; }
+                            else { nx = 0.f; ny = 1.f; nz = 0.f; }
+                            nxSum += nx; nySum += ny; nzSum += nz;
+                            wCnt += 1.f;
+                        }
+                    }
+                    if (wCnt < 0.5f) continue;
+                    const float invC = 1.f / wCnt;
+                    const float sLen = std::sqrt(nxSum * nxSum + nySum * nySum + nzSum * nzSum);
+                    float wnX = 0.f, wnY = 1.f, wnZ = 0.f;
+                    if (sLen > 1e-6f) { wnX = nxSum / sLen; wnY = nySum / sLen; wnZ = nzSum / sLen; }
+                    float vnx = vfw(0, 0) * wnX + vfw(0, 1) * wnY + vfw(0, 2) * wnZ;
+                    float vny = vfw(1, 0) * wnX + vfw(1, 1) * wnY + vfw(1, 2) * wnZ;
+                    float vnz = vfw(2, 0) * wnX + vfw(2, 1) * wnY + vfw(2, 2) * wnZ;
+                    const float vnLen = std::sqrt(vnx * vnx + vny * vny + vnz * vnz);
+                    if (vnLen > 1e-6f) { vnx /= vnLen; vny /= vnLen; vnz /= vnLen; }
+                    else { vnx = 0.f; vny = 0.f; vnz = 1.f; }
+
+                    const std::size_t qi = std::size_t(qy) * qw + qx;
+                    cap.visX8Quarter[0 * qCount + qi] = std::clamp(aoSum * invC, 0.f, 1.f);
+                    cap.visX8Quarter[1 * qCount + qi] = std::clamp(shSum * invC, 0.f, 1.f);
+                    cap.visX8Quarter[2 * qCount + qi] = std::clamp(stdSum * invC, 0.f, 1.f);
+                    cap.visX8Quarter[3 * qCount + qi] = std::clamp(penMax, 0.f, 1.f);
+                    cap.visX8Quarter[4 * qCount + qi] = vnx;
+                    cap.visX8Quarter[5 * qCount + qi] = vny;
+                    cap.visX8Quarter[6 * qCount + qi] = vnz;
+                    cap.visX8Quarter[7 * qCount + qi] = std::clamp((lenSum * invC) / 24.f, 0.f, 1.f);
+                }
+            }
+        }
+        gDatasetReadback.hasPendingVis = false;
+    }
+
+    if (!gDatasetReadback.hasPending) return anyOk;
+    const UINT hw = gDatasetReadback.halfW;
+    const UINT hh = gDatasetReadback.halfH;
+    const std::size_t count = std::size_t(hw) * hh;
+    cap.halfWidth = hw;
+    cap.halfHeight = hh;
+
+    std::vector<float> rSpec4, rGi4;
+    if (!MapReadbackHalf(gDatasetReadback.rawSpec, 4, rSpec4)
+        || !MapReadbackHalf(gDatasetReadback.rawGi, 4, rGi4))
+    {
+        gDatasetReadback.hasPending = false;
+        return false;
+    }
+    cap.rawSpec.resize(count * 3);
+    cap.rawGi.resize(count * 3);
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        for (int c = 0; c < 3; ++c)
+        {
+            cap.rawSpec[i * 3 + c] = rSpec4[i * 4 + c];
+            cap.rawGi[i * 3 + c] = rGi4[i * 4 + c];
+        }
+    }
+
+    if (!gDatasetReadback.rawOnly)
+    {
+        std::vector<float> hSpec4, hGi4, hHit2, rHit2, mom4, sSpec4, sGi4, fNorm2, fMat4;
+        if (!MapReadbackHalf(gDatasetReadback.histSpec, 4, hSpec4)
+            || !MapReadbackHalf(gDatasetReadback.histGi, 4, hGi4)
+            || !MapReadbackHalf(gDatasetReadback.histHit, 2, hHit2)
+            || !MapReadbackHalf(gDatasetReadback.rawHit, 2, rHit2)
+            || !MapReadbackHalf(gDatasetReadback.moments, 4, mom4)
+            || !MapReadbackHalf(gDatasetReadback.svgfSpec, 4, sSpec4)
+            || !MapReadbackHalf(gDatasetReadback.svgfGi, 4, sGi4)
+            || !MapReadbackHalf(gDatasetReadback.fullNormal, 2, fNorm2)
+            || !MapReadbackHalf(gDatasetReadback.fullMaterial, 4, fMat4))
+        {
+            gDatasetReadback.hasPending = false;
+            return false;
+        }
+        cap.svgfSpec.resize(count * 3);
+        cap.svgfGi.resize(count * 3);
+        cap.feat16.assign(16 * count, 0.f);
+
+        const int scaleX = (std::max)(1, int(std::lround(double(gDatasetReadback.fullW) / double(hw))));
+        const int scaleY = (std::max)(1, int(std::lround(double(gDatasetReadback.fullH) / double(hh))));
+        const UINT phase = ((gDatasetReadback.captureFlags & 1u) != 0u)
+            ? ((gDatasetReadback.captureFlags >> 2u) & 3u)
+            : (gDatasetReadback.frameIndex & 3u);
+        int subX = int(phase & 1u), subY = int((phase >> 1u) & 1u);
+        if (scaleX >= 4) { subX *= 2; subY *= 2; }
+
+        const auto& vfw = gDatasetReadback.viewFromWorld;
+        const auto& vfc = gDatasetReadback.viewFromClip;
+        const auto& wfv = gDatasetReadback.worldFromView;
+        const auto& pcw = gDatasetReadback.previousClipFromWorld;
+        auto mul4 = [](const flare::Mat4& m, float x, float y, float z, float w) -> std::array<float, 4> {
+            return {
+                m(0, 0) * x + m(0, 1) * y + m(0, 2) * z + m(0, 3) * w,
+                m(1, 0) * x + m(1, 1) * y + m(1, 2) * z + m(1, 3) * w,
+                m(2, 0) * x + m(2, 1) * y + m(2, 2) * z + m(2, 3) * w,
+                m(3, 0) * x + m(3, 1) * y + m(3, 2) * z + m(3, 3) * w
+            };
+        };
+        auto signedLog = [](float x) {
+            return (x < 0.f ? -1.f : 1.f) * std::log1p(std::abs(x));
+        };
+
+        for (UINT hy = 0; hy < hh; ++hy)
+        {
+            for (UINT hx = 0; hx < hw; ++hx)
+            {
+                const std::size_t idx = std::size_t(hy) * hw + hx;
+                for (int c = 0; c < 3; ++c)
+                {
+                    cap.svgfSpec[idx * 3 + c] = sSpec4[idx * 4 + c];
+                    cap.svgfGi[idx * 3 + c] = sGi4[idx * 4 + c];
+                }
+                const float viewDist = hSpec4[idx * 4 + 3];
+                if (viewDist <= 0.f) continue;
+
+                const int fx = (std::min)(int(hx) * scaleX + subX, int(gDatasetReadback.fullW) - 1);
+                const int fy = (std::min)(int(hy) * scaleY + subY, int(gDatasetReadback.fullH) - 1);
+                const std::size_t fIdx = std::size_t(fy) * gDatasetReadback.fullW + fx;
+
+                float nx = fNorm2[fIdx * 2 + 0];
+                float ny = fNorm2[fIdx * 2 + 1];
+                float nz = 1.f - std::abs(nx) - std::abs(ny);
+                if (nz < 0.f)
+                {
+                    const float ox = (1.f - std::abs(ny)) * (nx < 0.f ? -1.f : 1.f);
+                    const float oy = (1.f - std::abs(nx)) * (ny < 0.f ? -1.f : 1.f);
+                    nx = ox; ny = oy;
+                }
+                const float nLen = std::sqrt(nx * nx + ny * ny + nz * nz);
+                if (nLen > 1e-6f) { nx /= nLen; ny /= nLen; nz /= nLen; }
+                else { nx = 0.f; ny = 1.f; nz = 0.f; }
+                float vnx = vfw(0, 0) * nx + vfw(0, 1) * ny + vfw(0, 2) * nz;
+                float vny = vfw(1, 0) * nx + vfw(1, 1) * ny + vfw(1, 2) * nz;
+                float vnz = vfw(2, 0) * nx + vfw(2, 1) * ny + vfw(2, 2) * nz;
+                const float vnLen = std::sqrt(vnx * vnx + vny * vny + vnz * vnz);
+                if (vnLen > 1e-6f) { vnx /= vnLen; vny /= vnLen; vnz /= vnLen; }
+
+                const float matA = fMat4[fIdx * 4 + 3];
+                const UINT code = matA >= 0.f ? static_cast<UINT>(std::lround(matA)) : 16u;
+                const float rough = (std::max)(0.045f, float(code % 32u) / 31.f);
+                const float specHit = (std::max)(0.f, hHit2[idx * 2 + 0]);
+                const float giHit = (std::max)(0.f, hHit2[idx * 2 + 1]);
+                const float rawSpecHit = (std::max)(0.f, rHit2[idx * 2 + 0]);
+                const float rawGiHit = (std::max)(0.f, rHit2[idx * 2 + 1]);
+                const float histLen = std::clamp(mom4[idx * 4 + 2] / 24.f, 0.f, 1.f);
+
+                // c14: 与 HLSL ComputeScreenMotionSpeed 完全等价的无量纲屏幕运动速度
+                const float uvX = (float(fx) + 0.5f) / float(gDatasetReadback.fullW);
+                const float uvY = (float(fy) + 0.5f) / float(gDatasetReadback.fullH);
+                const auto rayV = mul4(vfc, uvX * 2.f - 1.f, 1.f - uvY * 2.f, 0.5f, 1.f);
+                const float invRw = std::abs(rayV[3]) > 1e-8f ? (1.f / rayV[3]) : 1.f;
+                const float rx = rayV[0] * invRw, ry = rayV[1] * invRw, rz = rayV[2] * invRw;
+                const float zScale = (std::abs(rz) > 1e-6f) ? (viewDist / (-rz)) : viewDist;
+                const auto wp = mul4(wfv, rx * zScale, ry * zScale, -viewDist, 1.f);
+                const auto pc = mul4(pcw, wp[0], wp[1], wp[2], 1.f);
+                float c14 = 1.f;
+                if (pc[3] > 1e-6f)
+                {
+                    const float puvX = (pc[0] / pc[3]) * 0.5f + 0.5f;
+                    const float puvY = (pc[1] / pc[3]) * -0.5f + 0.5f;
+                    if (puvX >= 0.f && puvX < 1.f && puvY >= 0.f && puvY < 1.f)
+                    {
+                        const float dx = uvX - puvX, dy = uvY - puvY;
+                        c14 = std::clamp(std::sqrt(dx * dx + dy * dy) * 20.f, 0.f, 1.f);
+                    }
+                }
+                const float dh0 = rawSpecHit - specHit;
+                const float dh1 = rawGiHit - giHit;
+                const float c15 = std::clamp(std::sqrt(dh0 * dh0 + dh1 * dh1) / (viewDist + 0.1f), 0.f, 1.f);
+
+                cap.feat16[0 * count + idx] = std::log1p((std::max)(0.f, hGi4[idx * 4 + 0]));
+                cap.feat16[1 * count + idx] = std::log1p((std::max)(0.f, hGi4[idx * 4 + 1]));
+                cap.feat16[2 * count + idx] = std::log1p((std::max)(0.f, hGi4[idx * 4 + 2]));
+                cap.feat16[3 * count + idx] = signedLog(hSpec4[idx * 4 + 0]);
+                cap.feat16[4 * count + idx] = signedLog(hSpec4[idx * 4 + 1]);
+                cap.feat16[5 * count + idx] = signedLog(hSpec4[idx * 4 + 2]);
+                cap.feat16[6 * count + idx] = std::log1p(viewDist);
+                cap.feat16[7 * count + idx] = vnx;
+                cap.feat16[8 * count + idx] = vny;
+                cap.feat16[9 * count + idx] = vnz;
+                cap.feat16[10 * count + idx] = giHit / (giHit + viewDist + 1e-4f);
+                cap.feat16[11 * count + idx] = specHit / (specHit + viewDist + 1e-4f);
+                cap.feat16[12 * count + idx] = rough;
+                cap.feat16[13 * count + idx] = histLen;
+                cap.feat16[14 * count + idx] = c14;
+                cap.feat16[15 * count + idx] = c15;
+            }
+        }
+    }
+    gDatasetReadback.hasPending = false;
+    return true;
+}
+#endif
 
 bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& frame,
     const D3D12FrameContent& content, D3D12StateRecording& states, const Localization& text)
@@ -1686,8 +2297,8 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
 
     const UINT prevVis = targets.visHistoryIndex;
     const UINT currVis = 1u - prevVis;
-    const UINT fullW = targets.width;
-    const UINT fullH = targets.height;
+    const UINT visW = targets.visWidth;
+    const UINT visH = targets.visHeight;
 
     auto passBase = [&](UINT passIdx) { return MeshTableCount + passIdx * PassStride; };
     auto setSrv2d = [&](UINT absSlot, ID3D12Resource* res, DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT) {
@@ -1764,11 +2375,11 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
     commands.SetComputeRootConstantBufferView(2, rtFrame.constants.Gpu());
     commands.SetComputeRootDescriptorTable(6, gpuSlot(0));
 
-    const UINT gx = (fullW + 7u) / 8u;
-    const UINT gy = (fullH + 7u) / 8u;
+    const UINT gx = (visW + 7u) / 8u;
+    const UINT gy = (visH + 7u) / 8u;
     const auto dispatchPass = [&](ComputeStage stage, UINT passIdx, UINT stepSize, UINT passSubIdx) {
         const UINT base = passBase(passIdx);
-        const UINT params[4]{stepSize, fullW, fullH, passSubIdx};
+        const UINT params[4]{stepSize, visW, visH, passSubIdx};
         commands.SetComputeRoot32BitConstants(3, 4, params, 0);
         commands.SetComputeRootDescriptorTable(4, gpuSlot(base));
         commands.SetComputeRootDescriptorTable(5, gpuSlot(base + PassSrvCount));
@@ -1777,9 +2388,33 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
     };
 
     if (!use(*targets.visRaw.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.TraceVisWrite")) return false;
+    if (slot.timestampHeap) commands.EndQuery(slot.timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0);
     dispatchPass(StageTraceVis, 0, 1, 0);
-    if (!uavBarrier(*targets.visRaw.Get(), "RT.TraceVisSync")
-        || !use(*targets.visRaw.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.TraceVisRead"))
+    if (slot.timestampHeap) commands.EndQuery(slot.timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 1);
+    if (!uavBarrier(*targets.visRaw.Get(), "RT.TraceVisSync")) return false;
+
+#if defined(FLARE_ENABLE_RT_DATASET_CAPTURE)
+    if (gDatasetCapture && gDatasetCapture->captureVisibility)
+    {
+        const auto* cb = reinterpret_cast<const D3D12RayTracingConstants*>(rtFrame.constants.cpu);
+        gDatasetReadback.visViewFromWorld = cb->viewFromWorld;
+        gDatasetReadback.visW = visW;
+        gDatasetReadback.visH = visH;
+        gDatasetReadback.visRawOnly = gDatasetCapture->captureRawOnly;
+        if (!RecordTextureReadback(*device.Get(), commands, states, *targets.visRaw.Get(), gDatasetReadback.visRaw, text))
+            return false;
+        if (gDatasetCapture->captureRawOnly)
+        {
+            gDatasetReadback.hasPendingVis = true;
+            if (!use(*targets.visibility.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, "RT.VisCapRawRead"))
+                return false;
+            commitBlasBuilds();
+            return true;
+        }
+    }
+#endif
+
+    if (!use(*targets.visRaw.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.TraceVisRead"))
     {
         return false;
     }
@@ -1800,23 +2435,65 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
         return false;
     }
 
-    if (!use(*targets.visScratch.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.VisATrous0Write")) return false;
-    dispatchPass(StageATrousVis, 2, 1, 0);
-    if (!uavBarrier(*targets.visScratch.Get(), "RT.VisATrous0Sync")
-        || !use(*targets.visScratch.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.VisATrous0Read")
-        || !use(*targets.visRaw.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.VisATrous1Write"))
+    bool usedNeuralVis = false;
+    if (rtFrame.statistics.neuralActive && sys.neural && targets.neural
+        && HasD3D12RayTracingNeuralVisibility(sys.neural)
+#if defined(FLARE_ENABLE_RT_DATASET_CAPTURE)
+        && (!gDatasetCapture || !gDatasetCapture->captureVisibility)
+#endif
+        )
     {
-        return false;
+        usedNeuralVis = RecordD3D12RayTracingNeuralVisibility(p, *sys.neural, frame, targets, states, currVis, text);
+        if (!usedNeuralVis)
+        {
+            commands.SetDescriptorHeaps(1, heaps);
+            commands.SetComputeRootSignature(sys.computeRoot.Get());
+            commands.SetComputeRootShaderResourceView(0, slot.tlas->GetGPUVirtualAddress());
+            commands.SetComputeRootShaderResourceView(1, rtFrame.surfaceInstancesUpload.Gpu());
+            commands.SetComputeRootConstantBufferView(2, rtFrame.constants.Gpu());
+            commands.SetComputeRootDescriptorTable(6, gpuSlot(0));
+        }
     }
-    dispatchPass(StageATrousVis, 3, 2, 1);
-    if (!uavBarrier(*targets.visRaw.Get(), "RT.VisATrous1Sync")
-        || !use(*targets.visRaw.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.VisATrous1Read")
-        || !use(*targets.visScratch.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.VisATrous2Scratch")
-        || !use(*targets.visibility.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.VisFinalWrite"))
+    if (!usedNeuralVis)
     {
-        return false;
+        if (!use(*targets.visScratch.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.VisATrous0Write")) return false;
+        dispatchPass(StageATrousVis, 2, 1, 0);
+        if (!uavBarrier(*targets.visScratch.Get(), "RT.VisATrous0Sync")
+            || !use(*targets.visScratch.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.VisATrous0Read")
+            || !use(*targets.visRaw.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.VisATrous1Write"))
+        {
+            return false;
+        }
+        dispatchPass(StageATrousVis, 3, 2, 1);
+        if (!uavBarrier(*targets.visRaw.Get(), "RT.VisATrous1Sync")
+            || !use(*targets.visRaw.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.VisATrous1Read")
+            || !use(*targets.visScratch.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.VisATrous2Scratch")
+            || !use(*targets.visibility.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.VisFinalWrite"))
+        {
+            return false;
+        }
+        dispatchPass(StageATrousVis, 4, 4, 2);
+#if defined(FLARE_ENABLE_RT_DATASET_CAPTURE)
+        if (gDatasetCapture && gDatasetCapture->captureVisibility && !gDatasetCapture->captureRawOnly)
+        {
+            if (!uavBarrier(*targets.visScratch.Get(), "RT.VisCapSvgfSync")
+                || !RecordTextureReadback(*device.Get(), commands, states, *targets.visHistory[currVis].Get(), gDatasetReadback.visHist, text)
+                || !RecordTextureReadback(*device.Get(), commands, states, *targets.visMoments[currVis].Get(), gDatasetReadback.visMom, text)
+                || !RecordTextureReadback(*device.Get(), commands, states, *targets.visScratch.Get(), gDatasetReadback.visSvgf, text))
+            {
+                return false;
+            }
+            gDatasetReadback.hasPendingVis = true;
+        }
+#endif
     }
-    dispatchPass(StageATrousVis, 4, 4, 2);
+    if (slot.timestampHeap && slot.timestampReadback)
+    {
+        commands.EndQuery(slot.timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2);
+        commands.ResolveQueryData(slot.timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 3, slot.timestampReadback.Get(), 0);
+        slot.timestampFence = p.nextFenceValue;
+        slot.timestampHadVis = true;
+    }
     if (!uavBarrier(*targets.visibility.Get(), "RT.VisFinalSync")
         || !use(*targets.visibility.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, "RT.VisGraphicsRead"))
     {
@@ -1918,18 +2595,26 @@ bool RecordD3D12RayTracingPostOpaque(D3D12Presentation& p, D3D12FrameContext& fr
         return h;
     };
     auto passBase = [&](UINT passIdx) { return MeshTableCount + passIdx * PassStride; };
-    auto setSrv2d = [&](UINT absSlot, ID3D12Resource* res) {
+    auto setSrv2d = [&](UINT absSlot, ID3D12Resource* res, DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT) {
         D3D12_SHADER_RESOURCE_VIEW_DESC d{};
-        d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        d.Format = fmt;
         d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         d.Texture2D.MipLevels = 1;
         device->CreateShaderResourceView(res, &d, cpuSlot(absSlot));
     };
-    auto setUav2d = [&](UINT absSlot, ID3D12Resource* res) {
+    auto setUav2d = [&](UINT absSlot, ID3D12Resource* res, DXGI_FORMAT fmt = DXGI_FORMAT_R16G16B16A16_FLOAT) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
-        u.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        u.Format = fmt;
         u.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device->CreateUnorderedAccessView(res, nullptr, &u, cpuSlot(absSlot));
+    };
+    auto setRawUav = [&](UINT absSlot, ID3D12Resource* res, UINT words) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC u{};
+        u.Format = DXGI_FORMAT_R32_TYPELESS;
+        u.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        u.Buffer.NumElements = words;
+        u.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
         device->CreateUnorderedAccessView(res, nullptr, &u, cpuSlot(absSlot));
     };
 
@@ -1937,19 +2622,28 @@ bool RecordD3D12RayTracingPostOpaque(D3D12Presentation& p, D3D12FrameContext& fr
     const UINT currInd = 1u - prevInd;
     const UINT halfW = targets.halfWidth;
     const UINT halfH = targets.halfHeight;
+    const auto denoiserMode = content.forward->rayTracing.denoiser;
+    const bool rawOnlyMode = (denoiserMode == rhi::RayTracingDenoiser::Raw);
 
-    for (UINT passIdx = 5; passIdx < 10; ++passIdx)
+    for (UINT passIdx = 5; passIdx < TotalPassCount; ++passIdx)
     {
         const UINT base = passBase(passIdx);
         WriteCommonSceneSrvs(*device.Get(), content, depthTarget, targets.sourceHdr.Get(), cpuSlot(base), inc);
         ClearPassExtraSlots(*device.Get(), cpuSlot(base), inc, true);
     }
 
+    // Pass 10: CSClearRadianceCache
+    {
+        const UINT b = passBase(10);
+        setRawUav(b + PassSrvCount + 4, targets.radianceCache.Get(), RadianceCacheCells * 4u);
+    }
     // Pass 5: CSTraceIndirect
     {
         const UINT b = passBase(5);
         setUav2d(b + PassSrvCount + 0, targets.specRaw.Get());
         setUav2d(b + PassSrvCount + 1, targets.giRaw.Get());
+        setUav2d(b + PassSrvCount + 3, targets.hitDistRaw.Get(), DXGI_FORMAT_R16G16_FLOAT);
+        setRawUav(b + PassSrvCount + 4, targets.radianceCache.Get(), RadianceCacheCells * 4u);
     }
     // Pass 6: CSTemporalIndirect
     {
@@ -1958,30 +2652,34 @@ bool RecordD3D12RayTracingPostOpaque(D3D12Presentation& p, D3D12FrameContext& fr
         setSrv2d(b + 7, targets.giRaw.Get());
         setSrv2d(b + 8, targets.specHistory[prevInd].Get());
         setSrv2d(b + 9, targets.giHistory[prevInd].Get());
+        setSrv2d(b + 10, targets.hitDistRaw.Get(), DXGI_FORMAT_R16G16_FLOAT);
+        setSrv2d(b + 11, targets.hitDistHistory[prevInd].Get(), DXGI_FORMAT_R16G16_FLOAT);
+        setSrv2d(b + 12, targets.indirectMoments[prevInd].Get());
         setUav2d(b + PassSrvCount + 0, targets.specHistory[currInd].Get());
         setUav2d(b + PassSrvCount + 1, targets.giHistory[currInd].Get());
-        setUav2d(b + PassSrvCount + 2, targets.indirectMoments.Get());
+        setUav2d(b + PassSrvCount + 2, targets.indirectMoments[currInd].Get());
+        setUav2d(b + PassSrvCount + 3, targets.hitDistHistory[currInd].Get(), DXGI_FORMAT_R16G16_FLOAT);
     }
     // Pass 7..9: CSATrousIndirect (steps 1, 2, 4)
     {
         const UINT b7 = passBase(7);
         setSrv2d(b7 + 6, targets.specHistory[currInd].Get());
         setSrv2d(b7 + 7, targets.giHistory[currInd].Get());
-        setSrv2d(b7 + 8, targets.indirectMoments.Get());
+        setSrv2d(b7 + 8, targets.indirectMoments[currInd].Get());
         setUav2d(b7 + PassSrvCount + 0, targets.specPing[0].Get());
         setUav2d(b7 + PassSrvCount + 1, targets.giPing[0].Get());
 
         const UINT b8 = passBase(8);
         setSrv2d(b8 + 6, targets.specPing[0].Get());
         setSrv2d(b8 + 7, targets.giPing[0].Get());
-        setSrv2d(b8 + 8, targets.indirectMoments.Get());
+        setSrv2d(b8 + 8, targets.indirectMoments[currInd].Get());
         setUav2d(b8 + PassSrvCount + 0, targets.specPing[1].Get());
         setUav2d(b8 + PassSrvCount + 1, targets.giPing[1].Get());
 
         const UINT b9 = passBase(9);
         setSrv2d(b9 + 6, targets.specPing[1].Get());
         setSrv2d(b9 + 7, targets.giPing[1].Get());
-        setSrv2d(b9 + 8, targets.indirectMoments.Get());
+        setSrv2d(b9 + 8, targets.indirectMoments[currInd].Get());
         setUav2d(b9 + PassSrvCount + 0, targets.specPing[0].Get());
         setUav2d(b9 + PassSrvCount + 1, targets.giPing[0].Get());
     }
@@ -1990,8 +2688,8 @@ bool RecordD3D12RayTracingPostOpaque(D3D12Presentation& p, D3D12FrameContext& fr
         WriteCommonSceneSrvs(*device.Get(), content, depthTarget, targets.sourceHdr.Get(),
                              cpuSlot(CompositeSrvBase), inc);
         ClearPassExtraSlots(*device.Get(), cpuSlot(CompositeSrvBase), inc, false);
-        setSrv2d(CompositeSrvBase + 6, targets.specPing[0].Get());
-        setSrv2d(CompositeSrvBase + 7, targets.giPing[0].Get());
+        setSrv2d(CompositeSrvBase + 6, rawOnlyMode ? targets.specRaw.Get() : targets.specPing[0].Get());
+        setSrv2d(CompositeSrvBase + 7, rawOnlyMode ? targets.giRaw.Get() : targets.giPing[0].Get());
     }
 
     ID3D12DescriptorHeap* heaps[]{slot.descriptors.Get()};
@@ -2014,60 +2712,168 @@ bool RecordD3D12RayTracingPostOpaque(D3D12Presentation& p, D3D12FrameContext& fr
         commands.Dispatch(gx, gy, 1);
     };
 
+    if (!use(*targets.radianceCache.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.RadCacheWrite"))
+        return false;
+    if (targets.radianceCacheNeedsClear)
+    {
+        const UINT base = passBase(10);
+        const UINT params[4]{1u, RadianceCacheCells, 1u, 0u};
+        commands.SetComputeRoot32BitConstants(3, 4, params, 0);
+        commands.SetComputeRootDescriptorTable(4, gpuSlot(base));
+        commands.SetComputeRootDescriptorTable(5, gpuSlot(base + PassSrvCount));
+        commands.SetPipelineState(sys.computePipelines[StageClearCache].Get());
+        commands.Dispatch(RadianceCacheCells / 256u, 1, 1);
+        if (!uavBarrier(*targets.radianceCache.Get(), "RT.RadCacheClearSync")) return false;
+        targets.radianceCacheNeedsClear = false;
+    }
+
     if (!use(*targets.specRaw.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.SpecRawWrite")
-        || !use(*targets.giRaw.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.GiRawWrite"))
+        || !use(*targets.giRaw.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.GiRawWrite")
+        || !use(*targets.hitDistRaw.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.HitRawWrite"))
     {
         return false;
     }
+    if (slot.timestampHeap) commands.EndQuery(slot.timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 3);
     dispatchPass(StageTraceIndirect, 5, 1, 0);
+    if (slot.timestampHeap) commands.EndQuery(slot.timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 4);
     if (!uavBarrier(*targets.specRaw.Get(), "RT.SpecRawSync")
         || !uavBarrier(*targets.giRaw.Get(), "RT.GiRawSync")
-        || !use(*targets.specRaw.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.SpecRawRead")
-        || !use(*targets.giRaw.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.GiRawRead"))
+        || !uavBarrier(*targets.hitDistRaw.Get(), "RT.HitRawSync")
+        || !uavBarrier(*targets.radianceCache.Get(), "RT.RadCacheSync"))
     {
         return false;
     }
 
-    if (!use(*targets.specHistory[prevInd].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.SpecHistRead")
-        || !use(*targets.giHistory[prevInd].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.GiHistRead")
-        || !use(*targets.specHistory[currInd].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.SpecHistWrite")
-        || !use(*targets.giHistory[currInd].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.GiHistWrite")
-        || !use(*targets.indirectMoments.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.IndMomWrite"))
+    if (rawOnlyMode)
     {
-        return false;
-    }
-    dispatchPass(StageTemporalIndirect, 6, 1, 0);
-    if (!uavBarrier(*targets.specHistory[currInd].Get(), "RT.SpecHistSync")
-        || !uavBarrier(*targets.giHistory[currInd].Get(), "RT.GiHistSync")
-        || !uavBarrier(*targets.indirectMoments.Get(), "RT.IndMomSync")
-        || !use(*targets.specHistory[currInd].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.SpecHistCurrRead")
-        || !use(*targets.giHistory[currInd].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.GiHistCurrRead")
-        || !use(*targets.indirectMoments.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.IndMomRead"))
-    {
-        return false;
-    }
-
-    const UINT steps[3]{1u, 2u, 4u};
-    for (UINT pass = 0; pass < 3; ++pass)
-    {
-        ID3D12Resource& outSpec = *targets.specPing[pass % 2u].Get();
-        ID3D12Resource& outGi = *targets.giPing[pass % 2u].Get();
-        if (!use(outSpec, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.SpecATrousWrite")
-            || !use(outGi, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.GiATrousWrite"))
+        if (!use(*targets.specRaw.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, "RT.SpecRawComp")
+            || !use(*targets.giRaw.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, "RT.GiRawComp"))
         {
             return false;
         }
-        dispatchPass(StageATrousIndirect, 7u + pass, steps[pass], pass);
-        if (!uavBarrier(outSpec, "RT.SpecATrousSync") || !uavBarrier(outGi, "RT.GiATrousSync"))
+    }
+    else
+    {
+        if (!use(*targets.specRaw.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.SpecRawRead")
+            || !use(*targets.giRaw.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.GiRawRead")
+            || !use(*targets.hitDistRaw.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.HitRawRead"))
+        {
             return false;
-        const auto nextState = (pass == 2u)
-            ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
-            : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-        if (!use(outSpec, nextState, "RT.SpecATrousRead") || !use(outGi, nextState, "RT.GiATrousRead"))
+        }
+        if (!use(*targets.specHistory[prevInd].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.SpecHistRead")
+            || !use(*targets.giHistory[prevInd].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.GiHistRead")
+            || !use(*targets.hitDistHistory[prevInd].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.HitHistRead")
+            || !use(*targets.indirectMoments[prevInd].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.IndMomPrevRead")
+            || !use(*targets.specHistory[currInd].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.SpecHistWrite")
+            || !use(*targets.giHistory[currInd].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.GiHistWrite")
+            || !use(*targets.hitDistHistory[currInd].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.HitHistWrite")
+            || !use(*targets.indirectMoments[currInd].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.IndMomWrite"))
+        {
             return false;
+        }
+        dispatchPass(StageTemporalIndirect, 6, 1, 0);
+        if (!uavBarrier(*targets.specHistory[currInd].Get(), "RT.SpecHistSync")
+            || !uavBarrier(*targets.giHistory[currInd].Get(), "RT.GiHistSync")
+            || !uavBarrier(*targets.hitDistHistory[currInd].Get(), "RT.HitHistSync")
+            || !uavBarrier(*targets.indirectMoments[currInd].Get(), "RT.IndMomSync")
+            || !use(*targets.specHistory[currInd].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.SpecHistCurrRead")
+            || !use(*targets.giHistory[currInd].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.GiHistCurrRead")
+            || !use(*targets.hitDistHistory[currInd].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.HitHistCurrRead")
+            || !use(*targets.indirectMoments[currInd].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.IndMomRead"))
+        {
+            return false;
+        }
+
+        bool usedNeural = false;
+        if (rtFrame.statistics.neuralActive && sys.neural && targets.neural)
+        {
+            usedNeural = RecordD3D12RayTracingNeural(p, *sys.neural, frame, targets, states, currInd, text);
+            if (!usedNeural)
+            {
+                rtFrame.statistics.neuralActive = false;
+                p.rayTracingStatistics.neuralActive = false;
+                commands.SetDescriptorHeaps(1, heaps);
+                commands.SetComputeRootSignature(sys.computeRoot.Get());
+                commands.SetComputeRootShaderResourceView(0, slot.tlas->GetGPUVirtualAddress());
+                commands.SetComputeRootShaderResourceView(1, rtFrame.surfaceInstancesUpload.Gpu());
+                commands.SetComputeRootConstantBufferView(2, rtFrame.constants.Gpu());
+                commands.SetComputeRootDescriptorTable(6, gpuSlot(0));
+            }
+        }
+        if (!usedNeural)
+        {
+            const UINT steps[3]{1u, 2u, 4u};
+            for (UINT pass = 0; pass < 3; ++pass)
+            {
+                ID3D12Resource& outSpec = *targets.specPing[pass % 2u].Get();
+                ID3D12Resource& outGi = *targets.giPing[pass % 2u].Get();
+                if (!use(outSpec, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.SpecATrousWrite")
+                    || !use(outGi, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.GiATrousWrite"))
+                {
+                    return false;
+                }
+                dispatchPass(StageATrousIndirect, 7u + pass, steps[pass], pass);
+                if (!uavBarrier(outSpec, "RT.SpecATrousSync") || !uavBarrier(outGi, "RT.GiATrousSync"))
+                    return false;
+                const auto nextState = (pass == 2u)
+                    ? D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                    : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                if (!use(outSpec, nextState, "RT.SpecATrousRead") || !use(outGi, nextState, "RT.GiATrousRead"))
+                    return false;
+            }
+        }
     }
 
+#if defined(FLARE_ENABLE_RT_DATASET_CAPTURE)
+    // 离线数据集采集暂存拷贝（仅本地开发工具构建启用，正式发行版完全剔除）。
+    if (gDatasetCapture && gDatasetCapture->captureIndirect)
+    {
+        const auto* cb = reinterpret_cast<const D3D12RayTracingConstants*>(rtFrame.constants.cpu);
+        gDatasetReadback.viewFromWorld = cb->viewFromWorld;
+        gDatasetReadback.viewFromClip = cb->viewFromClip;
+        gDatasetReadback.worldFromView = cb->worldFromView;
+        gDatasetReadback.previousClipFromWorld = cb->previousClipFromWorld;
+        gDatasetReadback.fullW = width;
+        gDatasetReadback.fullH = height;
+        gDatasetReadback.halfW = halfW;
+        gDatasetReadback.halfH = halfH;
+        gDatasetReadback.frameIndex = cb->flags[0];
+        gDatasetReadback.captureFlags = cb->extraFlags[1];
+        gDatasetReadback.rawOnly = gDatasetCapture->captureRawOnly || rawOnlyMode;
+        bool ok = RecordTextureReadback(*device.Get(), commands, states, *targets.specRaw.Get(), gDatasetReadback.rawSpec, text)
+            && RecordTextureReadback(*device.Get(), commands, states, *targets.giRaw.Get(), gDatasetReadback.rawGi, text);
+        if (ok && !gDatasetReadback.rawOnly)
+        {
+            ok = RecordTextureReadback(*device.Get(), commands, states, *targets.hitDistRaw.Get(), gDatasetReadback.rawHit, text)
+                && RecordTextureReadback(*device.Get(), commands, states, *targets.specHistory[currInd].Get(), gDatasetReadback.histSpec, text)
+                && RecordTextureReadback(*device.Get(), commands, states, *targets.giHistory[currInd].Get(), gDatasetReadback.histGi, text)
+                && RecordTextureReadback(*device.Get(), commands, states, *targets.hitDistHistory[currInd].Get(), gDatasetReadback.histHit, text)
+                && RecordTextureReadback(*device.Get(), commands, states, *targets.indirectMoments[currInd].Get(), gDatasetReadback.moments, text)
+                && RecordTextureReadback(*device.Get(), commands, states, *targets.specPing[0].Get(), gDatasetReadback.svgfSpec, text)
+                && RecordTextureReadback(*device.Get(), commands, states, *targets.giPing[0].Get(), gDatasetReadback.svgfGi, text)
+                && RecordTextureReadback(*device.Get(), commands, states, *depthTarget.normal.Get(), gDatasetReadback.fullNormal, text)
+                && RecordTextureReadback(*device.Get(), commands, states, *depthTarget.material.Get(), gDatasetReadback.fullMaterial, text);
+        }
+        gDatasetReadback.hasPending = ok;
+        // 恢复合成所需的着色器读取状态
+        if (rawOnlyMode)
+        {
+            if (!use(*targets.specRaw.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, "RT.SpecRawRestore")
+                || !use(*targets.giRaw.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, "RT.GiRawRestore"))
+            {
+                return false;
+            }
+        }
+        else if (!use(*targets.specPing[0].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, "RT.SpecPingRestore")
+            || !use(*targets.giPing[0].Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, "RT.GiPingRestore"))
+        {
+            return false;
+        }
+    }
+#endif
+
     // 2. 全屏双边升采样与物理能量守恒 HDR 合成。
+    if (slot.timestampHeap) commands.EndQuery(slot.timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 5);
     if (!use(*depthTarget.depth.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, "RT.CompDepth")
         || !use(*depthTarget.normal.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, "RT.CompNormal")
         || !use(*depthTarget.material.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, "RT.CompMaterial")
@@ -2088,6 +2894,14 @@ bool RecordD3D12RayTracingPostOpaque(D3D12Presentation& p, D3D12FrameContext& fr
     commands.OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     commands.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     commands.DrawInstanced(3, 1, 0, 0);
+    if (slot.timestampHeap && slot.timestampReadback)
+    {
+        commands.EndQuery(slot.timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 6);
+        commands.ResolveQueryData(slot.timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 3, 4,
+                                  slot.timestampReadback.Get(), sizeof(UINT64) * 3);
+        slot.timestampFence = p.nextFenceValue;
+        slot.timestampHadIndirect = true;
+    }
 
     targets.indirectHistoryIndex = currInd;
     ++targets.indirectFrames;

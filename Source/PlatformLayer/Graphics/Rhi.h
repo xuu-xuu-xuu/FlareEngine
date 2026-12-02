@@ -354,6 +354,7 @@ struct PostProcessSettings
     bool bloom=true,toneMapping=true,fxaa=true;
     float bloomThreshold=1,bloomStrength=0.08f;
     float vignette=0.0f,chromaticAberration=0.0f,filmGrain=0.0f;
+    float dofBlur=0.0f,dofFocusDistance=10.0f,dofFocusRange=8.0f,dofNearPlane=0.1f,dofFarPlane=1000.0f;
     // G15：GPU 自动曝光与 33³ LUT。默认关闭，保持既有 Reinhard/FXAA 路径逐字节不变。
     // 曝光为 1×1 R32_FLOAT ping-pong；LUT 只在参数变化时重建，关闭时 ToneMap 不采样。
     bool autoExposure=false,lutEnabled=false;
@@ -440,6 +441,12 @@ struct IndoorLightingSettings
     bool Enabled() const {return SurfaceEnabled()||(volumetricFog&&fogDensity>0&&fogDistance>0);}
 };
 // DXR 1.1 混合硬件光线追踪设置。关闭或硬件不支持时零开销回退光栅与屏幕空间路径。
+enum class RayTracingDenoiser : std::uint8_t
+{
+    Raw = 0,
+    Svgf = 1,
+    Neural = 2
+};
 struct RayTracingSettings
 {
     bool enabled=false;
@@ -447,6 +454,7 @@ struct RayTracingSettings
     float shadowStrength=1.f,reflectionStrength=1.f,aoStrength=.85f,giStrength=1.f;
     float aoRadius=1.5f,maxDistance=120.f,sunAngularRadius=.0093f,normalBias=.015f;
     float maxRoughness=.78f,historyBlendWeight=.90f;
+    RayTracingDenoiser denoiser=RayTracingDenoiser::Neural;
     Mat4 view,clipFromView;
     Mat4 previousClipFromWorld=Mat4::Identity();
     std::uint32_t frameIndex=0;
@@ -464,9 +472,11 @@ enum class RayTracingFallback : std::uint32_t
 struct RayTracingStatistics
 {
     bool requested=false,supported=false,valid=false,shadowsValid=false,aoValid=false,reflectionsValid=false,giValid=false;
+    bool neuralRequested=false,neuralActive=false;
     RayTracingFallback fallback=RayTracingFallback::None;
     std::uint32_t blasCount=0,blasBuilds=0,blasCacheHits=0,tlasInstances=0,uniqueMeshes=0,unsupportedDraws=0;
     std::uint64_t accelerationBytes=0,scratchBytes=0,denoiserBytes=0;
+    double traceVisMs=0.0,denoiseVisMs=0.0,traceIndirectMs=0.0,denoiseIndirectMs=0.0,compositeMs=0.0;
 };
 struct ForwardLighting
 {

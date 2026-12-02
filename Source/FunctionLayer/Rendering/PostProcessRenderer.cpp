@@ -36,6 +36,11 @@ rhi::PostProcessSettings PreparePostProcessSettings(const rhi::PostProcessSettin
     const auto limit=[&](float value,float maximum,float fallback){if(!IsFinite(value)){limited=true;return fallback;}const auto next=std::clamp(value,0.0f,maximum);limited|=next!=value;return next;};
     settings.bloomThreshold=limit(settings.bloomThreshold,65504,1);settings.bloomStrength=limit(settings.bloomStrength,4,0.08f);
     settings.vignette=limit(settings.vignette,1.0f,0.0f);settings.chromaticAberration=limit(settings.chromaticAberration,1.0f,0.0f);settings.filmGrain=limit(settings.filmGrain,1.0f,0.0f);
+    settings.dofBlur=limit(settings.dofBlur,1.0f,0.0f);
+    if(!IsFinite(settings.dofFocusDistance)||settings.dofFocusDistance<=0||settings.dofFocusDistance>1e5f){settings.dofFocusDistance=10.0f;limited=true;}
+    if(!IsFinite(settings.dofFocusRange)||settings.dofFocusRange<=0||settings.dofFocusRange>1e5f){settings.dofFocusRange=8.0f;limited=true;}
+    if(!IsFinite(settings.dofNearPlane)||settings.dofNearPlane<=0||settings.dofNearPlane>1e4f){settings.dofNearPlane=0.1f;limited=true;}
+    if(!IsFinite(settings.dofFarPlane)||settings.dofFarPlane<=settings.dofNearPlane||settings.dofFarPlane>1e6f){settings.dofFarPlane=std::max(settings.dofNearPlane+1.0f,1000.0f);limited=true;}
     // G15：曝光/LUT 参数与 CPU 参考保持同一合法域；非法值回退默认且只报告一次。
     settings.exposureDeltaSeconds=limit(settings.exposureDeltaSeconds,0.5f,1.0f/60.0f);
     settings.exposureLowPercentile=std::min(limit(settings.exposureLowPercentile,1,0.60f),1.0f);

@@ -40,7 +40,14 @@ set(raytracing_output "${CMAKE_CURRENT_BINARY_DIR}/Resources/Shaders/RayTracing.
 add_custom_command(OUTPUT "${raytracing_output}" "${raytracing_output}.json"
     COMMAND ShaderBuilder raytracing "${raytracing_source}" "${raytracing_output}"
     DEPENDS ShaderBuilder "${raytracing_source}" VERBATIM)
-add_custom_target(BuildRayTracingShaders DEPENDS "${raytracing_output}" "${raytracing_output}.json")
+set(raytracing_neural_source "${CMAKE_CURRENT_SOURCE_DIR}/Resources/Shaders/RayTracingNeural.hlsl")
+set(raytracing_neural_output "${CMAKE_CURRENT_BINARY_DIR}/Resources/Shaders/RayTracingNeural.hlsl.sebin")
+add_custom_command(OUTPUT "${raytracing_neural_output}" "${raytracing_neural_output}.json"
+    COMMAND ShaderBuilder rt-neural "${raytracing_neural_source}" "${raytracing_neural_output}"
+    DEPENDS ShaderBuilder "${raytracing_neural_source}" VERBATIM)
+add_custom_target(BuildRayTracingShaders DEPENDS
+    "${raytracing_output}" "${raytracing_output}.json"
+    "${raytracing_neural_output}" "${raytracing_neural_output}.json")
 add_dependencies(BuildShaders BuildRayTracingShaders)
 add_dependencies(FlareEditor BuildShaders)
 add_dependencies(EngineNative BuildShaders)
@@ -57,6 +64,12 @@ endforeach()
 add_custom_command(OUTPUT ${shading_assets}
     COMMAND RenderingCooker defaults "${CMAKE_CURRENT_BINARY_DIR}/Resources/Lighting"
     DEPENDS RenderingCooker VERBATIM)
-add_custom_target(BuildShadingResources ALL DEPENDS ${shading_assets})
+set(rt_neural_weights_src "${CMAKE_CURRENT_SOURCE_DIR}/Resources/Lighting/rt-reconstruction.senn")
+set(rt_neural_weights_dst "${CMAKE_CURRENT_BINARY_DIR}/Resources/Lighting/rt-reconstruction.senn")
+add_custom_command(OUTPUT "${rt_neural_weights_dst}"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/Resources/Lighting"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${rt_neural_weights_src}" "${rt_neural_weights_dst}"
+    DEPENDS "${rt_neural_weights_src}" VERBATIM)
+add_custom_target(BuildShadingResources ALL DEPENDS ${shading_assets} "${rt_neural_weights_dst}")
 add_dependencies(FlareEditor BuildShadingResources)
 add_dependencies(EngineNative BuildShadingResources)

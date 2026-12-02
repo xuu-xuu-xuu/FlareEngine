@@ -260,8 +260,8 @@ bool ShadowFilterFields(ID3D12ShaderReflection& shader,std::string& reason)
 bool PostBindings(ID3D12ShaderReflection& shader,rhi::PipelineKind kind,bool vertex,UINT layoutVersion,std::string& reason)
 {
     const bool overlay=kind==rhi::PipelineKind::UiOverlay,sampled=kind==rhi::PipelineKind::ToneMap||kind==rhi::PipelineKind::Fxaa;
-    // G15：ToneMap 27 布局在旧 t0/t1 之后追加 1×1 曝光与 33³ LUT；其余后处理技术保持 6 布局。
-    const UINT textureCount=overlay?0u:kind==rhi::PipelineKind::ToneMap?(layoutVersion==rhi::ToneMapLayoutVersion?4u:2u):1u;
+    // G15：ToneMap 27 布局在旧 t0/t1 之后追加 1×1 曝光与 33³ LUT；FXAA 复用 6 布局的 t0/t1（颜色与场景深度）。
+    const UINT textureCount=overlay?0u:kind==rhi::PipelineKind::ToneMap?(layoutVersion==rhi::ToneMapLayoutVersion?4u:2u):kind==rhi::PipelineKind::Fxaa?2u:1u;
     D3D12_SHADER_DESC desc{};if(FAILED(shader.GetDesc(&desc)))return false;
     const UINT expected=vertex?(overlay?1u:0u):1+textureCount+(sampled?1u:0u);
     if(desc.BoundResources!=expected){reason="post bindings="+std::to_string(desc.BoundResources)+", expected="+std::to_string(expected);return false;}

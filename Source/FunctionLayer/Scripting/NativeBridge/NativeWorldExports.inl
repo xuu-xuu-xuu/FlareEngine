@@ -170,6 +170,23 @@ int32_t FLARE_CALL flare_session_set_look(FLARE_Session handle,float mode,float 
         if(mode>2||blend<0||blend>1)return Error(FLARE_INVALID_ARGUMENT,"Bridge.InvalidArgument");
         s->appearance.lookMode=mode;s->appearance.lookBlend=blend;return FLARE_OK;});
 }
+int32_t FLARE_CALL flare_session_set_dof(FLARE_Session handle,float focus_distance,float focus_range,float blur) noexcept
+{
+    return Protect([&]() -> int32_t {auto* s=Find(handle);if(!s)return MissingSession();
+        if(!std::isfinite(focus_distance)||!std::isfinite(focus_range)||!std::isfinite(blur))return Error(FLARE_INVALID_ARGUMENT,"Bridge.InvalidArgument");
+        if(blur<0){s->appearance.dofOverride=false;s->appearance.dofBlur=0;return FLARE_OK;}
+        if(focus_distance<=0||focus_distance>1e5f||focus_range<=0||focus_range>1e5f||blur>1.0f)return Error(FLARE_INVALID_ARGUMENT,"Bridge.InvalidArgument");
+        s->appearance.dofOverride=true;s->appearance.dofFocusDistance=focus_distance;s->appearance.dofFocusRange=focus_range;s->appearance.dofBlur=blur;return FLARE_OK;});
+}
+int32_t FLARE_CALL flare_session_set_ray_tracing(FLARE_Session handle,int32_t enabled_override,int32_t denoiser_override) noexcept
+{
+    return Protect([&]() -> int32_t {auto* s=Find(handle);if(!s)return MissingSession();
+        if(enabled_override<-1||enabled_override>1||denoiser_override<-1||denoiser_override>2)
+            return Error(FLARE_INVALID_ARGUMENT,"Bridge.InvalidArgument");
+        s->appearance.rtEnabledOverride=enabled_override;
+        s->appearance.rtDenoiserOverride=denoiser_override;
+        return FLARE_OK;});
+}
 int32_t FLARE_CALL flare_camera_project_direction(FLARE_Session handle,uint64_t camera_stable_id,FLARE_Vector3 direction,FLARE_Vector2* screen_uv,int32_t* in_front) noexcept
 {
     return Protect([&]() -> int32_t {auto* s=Find(handle);if(!s)return MissingSession();

@@ -328,7 +328,7 @@ rhi::Result RecordShadowedFrameGraph(rhi::CommandContext& commands,const rhi::Fo
         graph.Read(toneMap,sceneColor);if(post->bloom)graph.Read(toneMap,bloomA);graph.Write(toneMap,ldr);
         const auto fxaa=AddGraphPass(graph,"FXAA",rhi::PassKind::Fxaa,rhi::ResourceUse::ColorWrite,rhi::ResourceUse::None,
             rhi::ResourceUse::ColorRead,false,false,GraphBody::Fxaa);
-        graph.Read(fxaa,ldr);graph.Write(fxaa,ldr);
+        graph.Read(fxaa,ldr);if(post->dofBlur>0)graph.Read(fxaa,sceneDepth);graph.Write(fxaa,ldr);
         const auto ui=AddGraphPass(graph,"UI",rhi::PassKind::Ui,rhi::ResourceUse::ColorWrite,rhi::ResourceUse::None,
             rhi::ResourceUse::None,false,false,GraphBody::Ui);
         graph.Read(ui,ldr);graph.Write(ui,ldr);

@@ -790,3 +790,15 @@ public static class F_Await
     /// <summary>等待到下一次固定物理步（FixedUpdate）继续执行。</summary>
     public static StepAwaitable FixedUpdate() => new(2, 0f);
 }
+
+/// <summary>运行时图形与光线追踪画质控制工具（适合游戏内画质设置菜单实时切换）。</summary>
+public static class F_Graphics
+{
+    /// <summary>运行时覆盖混合硬件光追开关与降噪重建模式（<c>null</c> 表示沿用当前场景设置）。</summary>
+    public static void SetRayTracing(bool? enabled = null, F_RayTracingDenoiser? denoiser = null)
+        => ScriptSystem.Current?.Session.SetRayTracing(enabled, denoiser);
+
+    /// <summary>清除运行时光追覆盖，恢复当前场景 RenderSettings 的默认配置。</summary>
+    public static void ResetRayTracing()
+        => ScriptSystem.Current?.Session.SetRayTracing(null, null);
+}

@@ -1087,6 +1087,11 @@ Result CommandContext::ConfigurePostProcess(const PostProcessSettings& settings,
         ||!IsFinite(settings.vignette)||settings.vignette<0||settings.vignette>1
         ||!IsFinite(settings.chromaticAberration)||settings.chromaticAberration<0||settings.chromaticAberration>1
         ||!IsFinite(settings.filmGrain)||settings.filmGrain<0||settings.filmGrain>1
+        ||!IsFinite(settings.dofBlur)||settings.dofBlur<0||settings.dofBlur>1
+        ||!IsFinite(settings.dofFocusDistance)||settings.dofFocusDistance<=0||settings.dofFocusDistance>1e5f
+        ||!IsFinite(settings.dofFocusRange)||settings.dofFocusRange<=0||settings.dofFocusRange>1e5f
+        ||!IsFinite(settings.dofNearPlane)||settings.dofNearPlane<=0||settings.dofNearPlane>1e4f
+        ||!IsFinite(settings.dofFarPlane)||settings.dofFarPlane<=settings.dofNearPlane||settings.dofFarPlane>1e6f
         ||!IsFinite(settings.exposureDeltaSeconds)||settings.exposureDeltaSeconds<0||settings.exposureDeltaSeconds>0.5
         ||!IsFinite(settings.exposureLowPercentile)||settings.exposureLowPercentile<0||settings.exposureLowPercentile>1
         ||!IsFinite(settings.exposureHighPercentile)||settings.exposureHighPercentile<0||settings.exposureHighPercentile>1
