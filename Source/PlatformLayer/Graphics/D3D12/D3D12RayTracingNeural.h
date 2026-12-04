@@ -11,7 +11,7 @@ class D3D12StateRecording;
 
 struct D3D12RayTracingNeuralSystem;
 
-// 将 Resources/Shaders/RayTracingNeural.hlsl 离线编译为 SENNSHD2 打包产物（9 个 SM 6.5 计算着色器）。
+// 将 Resources/Shaders/RayTracingNeural.hlsl 离线编译为 SENNSHD3 打包产物（11 个 SM 6.5 计算着色器）。
 bool WriteD3D12RayTracingNeuralShaders(const std::filesystem::path& sourcePath,
     const std::filesystem::path& outputPath, const Localization& text);
 

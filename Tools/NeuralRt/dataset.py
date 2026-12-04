@@ -1,4 +1,4 @@
-"""Flare Engine 二期光追神经网络数据集加载器（支持 SERTDS02 动态多帧序列 & 兼容 SERTDS01）。
+"""Flare Engine 四期光追神经网络数据集加载器（支持 SERTDS02 动态多帧序列 + 相机 projY 元数据 & 兼容 SERTDS01）。
 
 SERTDS02 二进制格式（由 Tests/RtDatasetCapture.cpp --mode indirect-motion 写出）：
   Header (64 bytes):
@@ -7,17 +7,10 @@ SERTDS02 二进制格式（由 Tests/RtDatasetCapture.cpp --mode indirect-motion
     uint32 height        = 半分辨率高（偶整数，例如 180）
     uint32 version       = 2
     uint32 gt_spp        = 双帧无偏真值采样数（例如 192）
-    uint32 reserved[10]  = 0
-  Payload (全部为 IEEE 754 float16，形状 [78, H, W] NCHW 连续存储):
-    [ 0:16] cold_feat    (16ch) 姿态 0 冷启动特征
-    [16:32] prev_feat    (16ch) 姿态 2 (t-1) 特征（含 c14 屏幕运动速度 & c15 命中深度跳变）
-    [32:38] prev_raw     ( 6ch) 姿态 2 单帧原始 rawGi3 + rawSpec3
-    [38:44] prev_gt      ( 6ch) 姿态 2 无偏真值 gtGi3 + gtSpec3
-    [44:60] curr_feat    (16ch) 姿态 3 (t) 特征（含 c14 & c15）
-    [60:66] curr_raw     ( 6ch) 姿态 3 单帧原始 rawGi3 + rawSpec3
-    [66:72] curr_svgf    ( 6ch) 姿态 3 传统 3 趟 SVGF 输出 svgfGi3 + svgfSpec3
-    [72:78] curr_gt      ( 6ch) 姿态 3 无偏真值 gtGi3 + gtSpec3
+    float  proj_y        = abs(clipFromView(1,1)) 垂直焦距系数（offset 24；旧文件 0 时回退 2.1445）
+    uint32 reserved[9]   = 0
 """
+import math
 from pathlib import Path
 import struct
 import numpy as np
@@ -41,37 +34,44 @@ def detect_family(path: Path) -> str:
 
 
 def load_sedata(path: Path) -> dict:
-    raw = path.read_bytes()
-    if len(raw) < HEADER_SIZE:
+    file_size = path.stat().st_size
+    if file_size < HEADER_SIZE:
         raise ValueError(f"Truncated .sedata file: {path}")
-    magic = raw[:8]
-    width, height, version, _flags = struct.unpack_from("<IIII", raw, 8)
+    with path.open("rb") as fh:
+        header = fh.read(HEADER_SIZE)
+    magic = header[:8]
+    width, height, version, _flags = struct.unpack_from("<IIII", header, 8)
     if width == 0 or height == 0:
         raise ValueError(f"Invalid dims in {path}: w={width} h={height}")
+    (proj_y_raw,) = struct.unpack_from("<f", header, 24)
+    proj_y = float(proj_y_raw) if (math.isfinite(proj_y_raw) and proj_y_raw > 0.05) else 2.1445
     pixels = width * height
 
     if magic == MAGIC_V2 and version == 2:
         total_ch = 78
         expected = HEADER_SIZE + total_ch * pixels * 2
-        if len(raw) != expected:
-            raise ValueError(f"SERTDS02 size mismatch in {path}: got {len(raw)}, expected {expected}")
-        arr = np.frombuffer(raw, dtype=np.float16, offset=HEADER_SIZE).astype(np.float32)
-        arr = np.nan_to_num(arr, nan=0.0, posinf=64.0, neginf=-32.0).reshape(total_ch, height, width)
+        if file_size != expected:
+            raise ValueError(f"SERTDS02 size mismatch in {path}: got {file_size}, expected {expected}")
+        # 只读内存映射，避免把 1.45 GiB 样本常驻私有堆内存导致 Windows 物理内存不足
+        arr = np.memmap(path, dtype=np.float16, mode="r", offset=HEADER_SIZE, shape=(total_ch, height, width))
         return {
             "version": 2,
             "family": detect_family(path),
             "name": path.name,
-            "cold": arr[0:16].copy(),
-            "prev": arr[16:32].copy(),
-            "prev_raw": arr[32:38].copy(),
-            "prev_gt": arr[38:44].copy(),
-            "curr": arr[44:60].copy(),
-            "curr_raw": arr[60:66].copy(),
-            "svgf": arr[66:72].copy(),
-            "gt": arr[72:78].copy(),
+            "proj_y": proj_y,
+            "frame_h": float(height),
+            "cold": arr[0:16],
+            "prev": arr[16:32],
+            "prev_raw": arr[32:38],
+            "prev_gt": arr[38:44],
+            "curr": arr[44:60],
+            "curr_raw": arr[60:66],
+            "svgf": arr[66:72],
+            "gt": arr[72:78],
         }
 
     if magic == MAGIC_V1 and version == 1:
+        raw = path.read_bytes()
         total_ch = 54
         expected = HEADER_SIZE + total_ch * pixels * 2
         if len(raw) != expected:
@@ -88,6 +88,8 @@ def load_sedata(path: Path) -> dict:
             "version": 1,
             "family": detect_family(path),
             "name": path.name,
+            "proj_y": proj_y,
+            "frame_h": float(height),
             "cold": pad16(arr[0:14]),
             "prev": pad16(arr[14:28]),
             "prev_raw": None,
@@ -103,20 +105,20 @@ def load_sedata(path: Path) -> dict:
 
 def unpack_sample(feat16: np.ndarray, raw6: np.ndarray | None = None,
                   exposure_scale: float = 1.0, synthesize_cold: bool = False):
-    """解码 16 通道无量纲特征、历史光照、当前单帧原始光照及几何张量；支持随机曝光与同姿态冷启动合成。"""
-    f = feat16.copy()
+    """解码 16 通道无量纲特征、历史光照、原始光照、几何与命中视差比；支持随机曝光与同姿态冷启动合成。"""
+    f = np.nan_to_num(feat16.astype(np.float32, copy=True), copy=False, nan=0.0, posinf=64.0, neginf=-32.0)
     gi_lin = np.expm1(np.clip(f[0:3], 0.0, 6.0)) * exposure_scale
     spec_lin = np.sign(f[3:6]) * np.expm1(np.clip(np.abs(f[3:6]), 0.0, 6.0)) * exposure_scale
 
     if raw6 is not None:
-        raw_gi = np.clip(raw6[0:3], 0.0, 64.0) * exposure_scale
-        raw_spec = np.clip(raw6[3:6], -32.0, 64.0) * exposure_scale
+        r6 = np.nan_to_num(raw6.astype(np.float32, copy=True), copy=False, nan=0.0, posinf=64.0, neginf=-32.0)
+        raw_gi = np.clip(r6[0:3], 0.0, 64.0) * exposure_scale
+        raw_spec = np.clip(r6[3:6], -32.0, 64.0) * exposure_scale
     else:
         raw_gi = gi_lin.copy()
         raw_spec = spec_lin.copy()
 
     if synthesize_cold and raw6 is not None:
-        # 使用同姿态单帧 Raw 合成精确冷启动样本（histLen = 1/24），零姿态错位
         gi_lin = raw_gi.copy()
         spec_lin = raw_spec.copy()
         f[0:3] = np.log1p(np.maximum(gi_lin, 0.0))
@@ -129,8 +131,11 @@ def unpack_sample(feat16: np.ndarray, raw6: np.ndarray | None = None,
 
     view_dist = np.expm1(np.clip(f[6:7], 0.0, 9.0))
     view_normal = f[7:10]
+    p_gi = np.clip(f[10:11], 0.0, 1.0)
+    p_spec = np.clip(f[11:12], 0.0, 1.0)
     roughness = np.clip(f[12:13], 0.045, 1.0)
-    return f, gi_lin, spec_lin, raw_gi, raw_spec, view_dist, view_normal, roughness
+    hist_norm = np.clip(f[13:14], 0.0, 1.0)
+    return f, gi_lin, spec_lin, raw_gi, raw_spec, view_dist, view_normal, roughness, p_gi, p_spec, hist_norm
 
 
 class RtDenoiseDataset(Dataset):
@@ -165,7 +170,6 @@ class RtDenoiseDataset(Dataset):
             gt_prev = crop(sample["prev_gt"])
             svgf = crop(sample["svgf"])
 
-            # 0.25x ~ 4.0x 宽范围随机曝光增强 + 20% 同姿态冷启动增强 + 50% 水平翻转（同步翻转 viewN.x）
             exp_scale = float(np.exp(np.random.uniform(np.log(0.25), np.log(4.0))))
             synth_cold = (np.random.rand() < 0.20)
             do_flip = (np.random.rand() < 0.50)
@@ -192,17 +196,20 @@ class RtDenoiseDataset(Dataset):
             exp_scale = 1.0
             synth_cold = False
 
-        x16, gi_in, spec_in, r_gi, r_sp, z, n, rough = unpack_sample(
+        x16, gi_in, spec_in, r_gi, r_sp, z, n, rough, p_gi, p_sp, h_norm = unpack_sample(
             f_curr, raw_curr, exp_scale, synthesize_cold=synth_cold)
-        x16_p, gi_p, spec_p, r_gi_p, r_sp_p, z_p, n_p, rough_p = unpack_sample(
+        x16_p, gi_p, spec_p, r_gi_p, r_sp_p, z_p, n_p, rough_p, p_gi_p, p_sp_p, h_norm_p = unpack_sample(
             f_prev, raw_prev, exp_scale, synthesize_cold=False)
 
-        gt_gi = np.clip(gt[0:3], 0.0, 64.0) * exp_scale
-        gt_spec = np.clip(gt[3:6], -32.0, 64.0) * exp_scale
-        gt_gi_p = np.clip(gt_prev[0:3], 0.0, 64.0) * exp_scale
-        gt_spec_p = np.clip(gt_prev[3:6], -32.0, 64.0) * exp_scale
-        svgf_gi = np.clip(svgf[0:3], 0.0, 64.0) * exp_scale
-        svgf_spec = np.clip(svgf[3:6], -32.0, 64.0) * exp_scale
+        gt_f = np.nan_to_num(gt.astype(np.float32, copy=True), copy=False, nan=0.0, posinf=64.0, neginf=-32.0)
+        gt_p_f = np.nan_to_num(gt_prev.astype(np.float32, copy=True), copy=False, nan=0.0, posinf=64.0, neginf=-32.0)
+        svgf_f = np.nan_to_num(svgf.astype(np.float32, copy=True), copy=False, nan=0.0, posinf=64.0, neginf=-32.0)
+        gt_gi = np.clip(gt_f[0:3], 0.0, 64.0) * exp_scale
+        gt_spec = np.clip(gt_f[3:6], -32.0, 64.0) * exp_scale
+        gt_gi_p = np.clip(gt_p_f[0:3], 0.0, 64.0) * exp_scale
+        gt_spec_p = np.clip(gt_p_f[3:6], -32.0, 64.0) * exp_scale
+        svgf_gi = np.clip(svgf_f[0:3], 0.0, 64.0) * exp_scale
+        svgf_spec = np.clip(svgf_f[3:6], -32.0, 64.0) * exp_scale
 
         return {
             "x16": torch.from_numpy(x16),
@@ -213,6 +220,9 @@ class RtDenoiseDataset(Dataset):
             "z": torch.from_numpy(z),
             "n": torch.from_numpy(n),
             "rough": torch.from_numpy(rough),
+            "p_gi": torch.from_numpy(p_gi),
+            "p_spec": torch.from_numpy(p_sp),
+            "hist_norm": torch.from_numpy(h_norm),
             "x16_prev": torch.from_numpy(x16_p),
             "gi_prev": torch.from_numpy(gi_p),
             "spec_prev": torch.from_numpy(spec_p),
@@ -221,11 +231,16 @@ class RtDenoiseDataset(Dataset):
             "z_prev": torch.from_numpy(z_p),
             "n_prev": torch.from_numpy(n_p),
             "rough_prev": torch.from_numpy(rough_p),
+            "p_gi_prev": torch.from_numpy(p_gi_p),
+            "p_spec_prev": torch.from_numpy(p_sp_p),
+            "hist_norm_prev": torch.from_numpy(h_norm_p),
             "gt_gi": torch.from_numpy(gt_gi),
             "gt_spec": torch.from_numpy(gt_spec),
             "gt_gi_prev": torch.from_numpy(gt_gi_p),
             "gt_spec_prev": torch.from_numpy(gt_spec_p),
             "svgf_gi": torch.from_numpy(svgf_gi),
             "svgf_spec": torch.from_numpy(svgf_spec),
+            "proj_y": torch.tensor(sample["proj_y"], dtype=torch.float32),
+            "frame_h": torch.tensor(sample["frame_h"], dtype=torch.float32),
             "family": sample["family"],
         }

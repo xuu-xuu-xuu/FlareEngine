@@ -842,7 +842,7 @@ public class ShopPedestal : F_Behaviour
 | :--- | :--- | :--- |
 | `Raw` | `0` | 原始追踪直出（仅用于对比噪点与调试） |
 | `Svgf` | `1` | 传统 3 趟 À-Trous 小波降噪 |
-| `Neural` | `2` | 纯 SM 6.5 HLSL 双阶段片上神经重建（`SENN2`，默认推荐；显卡不支持时自动无损回退 `Svgf`） |
+| `Neural` | `2` | 纯 SM 6.5 HLSL 双阶段片上神经重建（`SENN4`，默认推荐；显卡不支持时自动无损回退 `Svgf`） |
 
 **`F_Graphics` 静态方法（零配置，适合自制游戏画质设置页与快捷键对比）：**
 
@@ -858,7 +858,7 @@ public class RayTracingAndDofHotkeys : F_Behaviour
 {
     public override void F_Update(float delta)
     {
-        // F6: 开启混合硬件光追并启用纯 HLSL 神经重建 (SENN2)
+        // F6: 开启混合硬件光追并启用纯 HLSL 神经重建 (SENN4)
         if (F_Input.KeyDown(F_Key.F6))
             F_Graphics.SetRayTracing(enabled: true, denoiser: F_RayTracingDenoiser.Neural);
 

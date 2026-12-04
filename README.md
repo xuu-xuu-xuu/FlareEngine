@@ -37,7 +37,7 @@
 
 ## 核心特性
 
-- **DirectX 12 现代渲染与神经光追**：多散射 PBR、PSSM + 硬件双线性 Vogel 软阴影、Forward+ 局部光、GTAO / SSGI / SSR / 体积雾、SM 6.5 Mesh Shader，以及集成**零外部 DLL 纯 SM 6.5 HLSL 双阶段片上神经重建**（`20.5 KiB` `SENN2` 统一权重，覆盖软阴影/RTAO 与 GGX 各向异性反射/多弹射 RTGI，1080p 提速 `1.4×–3.1×` 且支持 SVGF / 光栅自动无损回退）的 DXR 1.1 混合硬件光追。
+- **DirectX 12 现代渲染与神经光追**：多散射 PBR、PSSM + 硬件双线性 Vogel 软阴影、Forward+ 局部光、GTAO / SSGI / SSR / 体积雾、SM 6.5 Mesh Shader，以及集成**零外部 DLL 纯 SM 6.5 HLSL 双阶段片上神经重建**（`21.0 KiB` `SENN4` 统一权重，结合物理半径双趟 ReBLUR 级联、Pairwise-MIS 空间 ReSTIR GI / 4 邻域 GGX 反射复用与虚拟反射点重投影，1080p 较同管线 SVGF 快 `20%–26%` 且省显存 `-11.5 MiB`，较初版提速达 `3.85×`，支持 SVGF / 光栅自动无损回退）的 DXR 1.1 混合硬件光追。
 - **Unity 风格多 Pass 着色器与 ASE 连线图**：提供简明直观的 `.fshader.hlsl` 表面着色器（支持最多 8 Pass、卡通背面外扩描边、发光叠加、隔墙 X-Ray 透视与切回窗口零重启热编译）及内置 9 大类 138 节点的 `.fshader.json` 可视化连线面板，主视口模型与动态光源预览球双路实时联动。
 - **自研一体化编辑器**：零第三方 IMGUI 依赖，支持多窗口停靠与自由布局、Per-Monitor DPI、多选编辑与预制体覆写、3D 视口控制柄、运行期热调参及原生中英文界面。
 - **C# 零重启热重载**：基于 .NET 10 与统一 `F_` 游戏 API，自动同步外部 IDE 解决方案（`.sln`）及中文智能提示，保存脚本即原位热重载，无需重启编辑器。

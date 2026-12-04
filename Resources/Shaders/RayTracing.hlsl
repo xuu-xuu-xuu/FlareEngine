@@ -70,11 +70,16 @@ Texture2D<float2> rtInputRgB : register(t13, space0);
 Texture2D<float4> rtInputE : register(t14, space0);
 
 #ifndef SE_RT_COMPOSITE_ONLY
+Texture2D<uint> rtInputU0 : register(t15, space0);
+Texture2D<uint> rtInputU1 : register(t16, space0);
+
 RWTexture2D<float4> rtOutA : register(u0, space0);
 RWTexture2D<float4> rtOutB : register(u1, space0);
 RWTexture2D<float4> rtOutC : register(u2, space0);
 RWTexture2D<float2> rtVisibilityOut : register(u3, space0);
 RWByteAddressBuffer rtRadianceCache : register(u4, space0);
+RWTexture2D<uint> rtOutU0 : register(u5, space0);
+RWTexture2D<uint> rtOutU1 : register(u6, space0);
 
 ByteAddressBuffer rtMeshVertices[64] : register(t0, space1);
 Buffer<uint> rtMeshIndices[64] : register(t0, space2);
@@ -214,11 +219,20 @@ float3 EvaluateEnvironmentOrSky(float3 worldDir, float mipFraction)
     return max(sky, 0.0);
 }
 
-int2 VisToFullPixel(int2 visPixel)
+int2 VisSubOffset(int scale, uint frameIdx)
+{
+    if (scale <= 1) return int2(0, 0);
+    uint phase = ((rtExtraFlags.y & 1u) != 0u) ? ((rtExtraFlags.y >> 2u) & 3u) : (frameIdx & 3u);
+    int2 sub = int2(int(phase & 1u), int((phase >> 1u) & 1u));
+    if (scale >= 4) sub *= (scale / 2);
+    return sub;
+}
+
+int2 VisToFullPixel(int2 visPixel, uint frameIdx)
 {
     int scale = max(1, int(rtExtraFlags.z));
     int2 fullExtent = int2(rtViewport.xy);
-    return min(visPixel * scale + (scale > 1 ? int2(scale / 2, scale / 2) : int2(0, 0)), fullExtent - 1);
+    return min(visPixel * scale + VisSubOffset(scale, frameIdx), fullExtent - 1);
 }
 
 int2 HalfToFullPixel(int2 halfPixel, uint frameIdx)
@@ -279,7 +293,7 @@ float3 QueryRadianceCache(float3 worldPos, float3 normal, float viewDist)
     uint4 entry = rtRadianceCache.Load4(slot * 16u);
     uint count = entry.z >> 16;
     uint age = rtExtraFlags.w - entry.w;
-    if (entry.x != tag || count == 0u || age > 120u)
+    if (entry.x != tag || count == 0u || ((rtExtraFlags.y & 2u) == 0u && age > 120u))
         return float3(0.0, 0.0, 0.0);
     float3 cached = float3(
         f16tof32(entry.y & 0xFFFFu),
@@ -320,11 +334,12 @@ void CSClearRadianceCache(uint3 dispatchId : SV_DispatchThreadID)
         rtRadianceCache.Store4(idx * 16u, uint4(0u, 0u, 0u, 0u));
 }
 
-// 追踪主间接光线并在命中点估值：结合多弹射哈希辐射缓存 + RIS 单光源真实阴影抽样，并输出真实命中距离 outHitT。
+// 追踪主间接光线并在命中点估值：结合多弹射哈希辐射缓存 + RIS 单光源真实阴影抽样，并输出真实命中距离 outHitT 与命中法线 outHitNormal。
 float4 EvaluateSceneRay(float3 origin, float3 rayDir, float maxDist, float fallbackMip,
-    bool secondaryShadow, float uLight, bool allowCacheUpdate, out float outHitT)
+    bool secondaryShadow, float uLight, bool allowCacheUpdate, out float outHitT, out float3 outHitNormal)
 {
     outHitT = maxDist;
+    outHitNormal = float3(0.0, 0.0, 0.0);
     RayDesc ray;
     ray.Origin = origin;
     ray.Direction = rayDir;
@@ -346,6 +361,7 @@ float4 EvaluateSceneRay(float3 origin, float3 rayDir, float maxDist, float fallb
     uint instId = q.CommittedInstanceID();
     if (instId >= rtIndirectFlags.z)
     {
+        outHitNormal = -rayDir;
         return float4(EvaluateEnvironmentOrSky(rayDir, fallbackMip), 1.0);
     }
 
@@ -390,6 +406,7 @@ float4 EvaluateSceneRay(float3 origin, float3 rayDir, float maxDist, float fallb
             hitAlbedo *= sampledTex;
         }
     }
+    outHitNormal = hitNormal;
 
     if (inst.materialParams.z > 0.5)
     {
@@ -564,8 +581,44 @@ float4 EvaluateSceneRay(float3 origin, float3 rayDir, float maxDist, float fallb
 }
 
 // ============================================================================
-// 阶段 1：可见性硬件光追（方向光软阴影 + RTAO）与 SVGF 时空滤波
+// 阶段 1：双帧棋盘格全分辨率可见性硬件光追（方向光软阴影 + RTAO）与 R32_UINT 位压缩时域/SVGF
 // ============================================================================
+
+uint PackVisHist(float ao, float sh, float variance, float penumbra, float histLen)
+{
+    uint a9 = min(511u, uint(round(saturate(ao) * 511.0)));
+    uint s9 = min(511u, uint(round(saturate(sh) * 511.0)));
+    uint v5 = min(31u, uint(round(saturate(sqrt(max(0.0, variance))) * 31.0)));
+    uint p5 = min(31u, uint(round(saturate(sqrt(max(0.0, penumbra))) * 31.0)));
+    uint l4 = min(15u, uint(round(clamp(histLen, 0.0, 15.0))));
+    return a9 | (s9 << 9u) | (v5 << 18u) | (p5 << 23u) | (l4 << 28u);
+}
+
+void UnpackVisHist(uint packed, out float ao, out float sh, out float variance, out float penumbra, out float histLen)
+{
+    ao = float(packed & 511u) * (1.0 / 511.0);
+    sh = float((packed >> 9u) & 511u) * (1.0 / 511.0);
+    float sv = float((packed >> 18u) & 31u) * (1.0 / 31.0);
+    float sp = float((packed >> 23u) & 31u) * (1.0 / 31.0);
+    variance = sv * sv;
+    penumbra = sp * sp;
+    histLen = float((packed >> 28u) & 15u);
+}
+
+uint PackVisGeom(float viewDist, float2 octN)
+{
+    uint z16 = (viewDist <= 0.0) ? 0u : max(1u, f32tof16(clamp(viewDist, 1e-3, 65000.0)) & 0xFFFFu);
+    uint nx8 = min(255u, uint(round(saturate(octN.x * 0.5 + 0.5) * 255.0)));
+    uint ny8 = min(255u, uint(round(saturate(octN.y * 0.5 + 0.5) * 255.0)));
+    return z16 | (nx8 << 16u) | (ny8 << 24u);
+}
+
+void UnpackVisGeom(uint packed, out float viewDist, out float2 octN)
+{
+    uint z16 = packed & 0xFFFFu;
+    viewDist = (z16 == 0u) ? -1.0 : f16tof32(z16);
+    octN = float2(float((packed >> 16u) & 255u), float((packed >> 24u) & 255u)) * (2.0 / 255.0) - 1.0;
+}
 
 [numthreads(8, 8, 1)]
 void CSTraceVisibility(uint3 dispatchId : SV_DispatchThreadID)
@@ -574,7 +627,7 @@ void CSTraceVisibility(uint3 dispatchId : SV_DispatchThreadID)
     int2 extent = int2(rtPassParams.yz);
     if (any(pixel >= extent)) return;
 
-    int2 fullPixel = VisToFullPixel(pixel);
+    int2 fullPixel = VisToFullPixel(pixel, rtFlags.x);
     float depth = sceneDepth.Load(int3(fullPixel, 0));
     uint fbMode = uint(round(rtTemporalParams.w));
     float2 fallbackVis = float2(1.0, 1.0);
@@ -587,7 +640,7 @@ void CSTraceVisibility(uint3 dispatchId : SV_DispatchThreadID)
 
     if (depth >= 1.0)
     {
-        rtOutA[pixel] = float4(fallbackVis.x, fallbackVis.y, -1.0, 0.0);
+        rtOutA[pixel] = float4(saturate(fallbackVis.x), saturate(fallbackVis.y), 0.0, 0.0);
         return;
     }
 
@@ -655,7 +708,8 @@ void CSTraceVisibility(uint3 dispatchId : SV_DispatchThreadID)
             if (qSh.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
                 shadow = 0.0;
-                penumbra = saturate(qSh.CommittedRayT() * diskRadius * 12.0);
+                float projY = abs(rtClipFromView[1][1]);
+                penumbra = saturate((qSh.CommittedRayT() * diskRadius * 0.5 * projY) / max(viewDist, 0.15) * 8.0);
             }
             else
             {
@@ -664,55 +718,89 @@ void CSTraceVisibility(uint3 dispatchId : SV_DispatchThreadID)
         }
     }
 
-    rtOutA[pixel] = float4(ao, shadow, viewDist, penumbra);
+    rtOutA[pixel] = float4(saturate(ao), saturate(shadow), sqrt(saturate(penumbra)), 1.0);
 }
 
-[numthreads(8, 8, 1)]
-void CSTemporalVisibility(uint3 dispatchId : SV_DispatchThreadID)
+float FastLinearViewZ(float depth)
 {
-    int2 pixel = int2(dispatchId.xy);
+    float vz = rtViewFromClip[2][2] * depth + rtViewFromClip[2][3];
+    float vw = rtViewFromClip[3][2] * depth + rtViewFromClip[3][3];
+    return max(1e-3, -(vz / (abs(vw) > 1e-8 ? vw : 1e-8)));
+}
+
+groupshared float4 gsTempVisRaw[180]; // 18x10 共享瓦片 (ao, sh, sqrtPen, viewDist)，3x3 方差盒零额外全局读（2.8 KiB -> 100% 占空比）
+
+[numthreads(16, 8, 1)]
+void CSTemporalVisibility(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID,
+                          uint3 dispatchId : SV_DispatchThreadID, uint tid : SV_GroupIndex)
+{
     int2 extent = int2(rtPassParams.yz);
+    int2 basePx = int2(groupId.x * 16u, groupId.y * 8u) - 1;
+    for (uint idx = tid; idx < 180u; idx += 128u)
+    {
+        uint lyU = (idx * 3641u) >> 16u; // 精确 idx / 18 (0..179)
+        uint lxU = idx - lyU * 18u;
+        int2 q = clamp(basePx + int2(int(lxU), int(lyU)), int2(0, 0), extent - 1);
+        float4 rawV = rtInputA.Load(int3(q, 0));
+        float qZ = -1.0;
+        if (rawV.w >= 0.5)
+        {
+            int2 qFull = VisToFullPixel(q, rtFlags.x);
+            float qD = sceneDepth.Load(int3(qFull, 0));
+            if (qD < 1.0) qZ = FastLinearViewZ(qD);
+        }
+        gsTempVisRaw[idx] = float4(rawV.x, rawV.y, rawV.z, qZ);
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    int2 pixel = int2(dispatchId.xy);
     if (any(pixel >= extent)) return;
 
-    float4 curr = rtInputA.Load(int3(pixel, 0));
-    if (curr.z <= 0.0)
+    int lx = int(localId.x) + 1;
+    int ly = int(localId.y) + 1;
+    float4 cTile = gsTempVisRaw[ly * 18 + lx];
+    float viewDist = cTile.w;
+    if (viewDist <= 0.0)
     {
-        rtOutA[pixel] = float4(curr.xy, -1.0, 0.0);
-        rtOutB[pixel] = 0.0;
+        rtOutU0[pixel] = PackVisHist(cTile.x, cTile.y, 0.0, 0.0, 0.0);
+        rtOutU1[pixel] = 0u;
         return;
     }
 
-    int2 fullPixel = VisToFullPixel(pixel);
+    int2 fullPixel = VisToFullPixel(pixel, rtFlags.x);
     float depth = sceneDepth.Load(int3(fullPixel, 0));
     float3 viewPos = ViewPosAt(FullUv(fullPixel), depth);
     float3 worldPos = WorldPosFromView(viewPos);
     float2 currOctN = sceneNormal.Load(int3(fullPixel, 0));
     float3 currN = DecodeOctNormal(currOctN);
 
-    float2 m1 = 0.0, m2 = 0.0;
-    float maxPenumbra = curr.w;
-    float wBoxSum = 0.0;
+    float2 currVis = cTile.xy;
+    float maxPenumbra = cTile.z * cTile.z;
+    float2 m1 = currVis;
+    float2 m2 = currVis * currVis;
+    float wBoxSum = 1.0;
+    float depthBoxTol = max(0.06, viewDist * 0.04);
+
     [unroll] for (int dy = -1; dy <= 1; ++dy)
     {
         [unroll] for (int dx = -1; dx <= 1; ++dx)
         {
-            int2 q = clamp(pixel + int2(dx, dy), int2(0, 0), extent - 1);
-            float4 s = rtInputA.Load(int3(q, 0));
-            if (s.z <= 0.0) continue;
-            if (abs(s.z - curr.z) > max(0.06, curr.z * 0.04)) continue;
+            if (dx == 0 && dy == 0) continue;
+            float4 s = gsTempVisRaw[(ly + dy) * 18 + (lx + dx)];
+            if (s.w <= 0.0 || abs(s.w - viewDist) > depthBoxTol) continue;
             m1 += s.xy;
             m2 += s.xy * s.xy;
-            maxPenumbra = max(maxPenumbra, s.w);
+            maxPenumbra = max(maxPenumbra, s.z * s.z);
             wBoxSum += 1.0;
         }
     }
-    m1 /= max(1.0, wBoxSum);
-    m2 /= max(1.0, wBoxSum);
+    m1 /= wBoxSum;
+    m2 /= wBoxSum;
     float2 sigma = sqrt(max(0.0, m2 - m1 * m1));
     float2 clampMin = saturate(m1 - 1.5 * sigma - 0.02);
     float2 clampMax = saturate(m1 + 1.5 * sigma + 0.02);
 
-    float2 accum = curr.xy;
+    float2 accum = currVis;
     float histLen = 1.0;
     float combinedVar = max(sigma.x * sigma.x, sigma.y * sigma.y);
 
@@ -724,45 +812,78 @@ void CSTemporalVisibility(uint3 dispatchId : SV_DispatchThreadID)
             float2 prevUv = prevClip.xy / prevClip.w * float2(0.5, -0.5) + 0.5;
             if (all(prevUv >= 0.0) && all(prevUv < 1.0))
             {
-                float2 prevTexel = prevUv * float2(extent) - 0.5;
+                int visScaleI = max(1, int(rtExtraFlags.z));
+                int2 prevSub = VisSubOffset(visScaleI, rtFlags.x - 1u);
+                float2 prevSubOff = (visScaleI > 1) ? ((float2(prevSub) + 0.5) / float(visScaleI)) : float2(0.5, 0.5);
+                float2 prevTexel = prevUv * float2(extent) - prevSubOff;
                 int2 baseTc = int2(floor(prevTexel));
                 float2 f = frac(prevTexel);
                 float2 histSum = 0.0;
-                float lenSum = 0.0, varSum = 0.0, wSum = 0.0;
-                float depthTol = max(0.05, curr.z * 0.05);
+                float lenSum = 0.0, varSum = 0.0, wSum = 0.0, penHistMax = 0.0;
+                float depthTol = max(0.05, viewDist * 0.05);
 
                 [unroll] for (int oy = 0; oy <= 1; ++oy)
                 {
                     [unroll] for (int ox = 0; ox <= 1; ++ox)
                     {
-                        int2 tc = clamp(baseTc + int2(ox, oy), int2(0, 0), extent - 1);
-                        float4 hVal = rtInputB.Load(int3(tc, 0));
-                        if (hVal.z <= 0.0 || abs(hVal.z - curr.z) > depthTol) continue;
-                        float4 hMeta = rtInputC.Load(int3(tc, 0));
-                        float3 prevN = DecodeOctNormal(hMeta.zw);
-                        if (dot(currN, prevN) < 0.85) continue;
                         float bw = (ox == 0 ? 1.0 - f.x : f.x) * (oy == 0 ? 1.0 - f.y : f.y);
-                        histSum += hVal.xy * bw;
-                        lenSum += hVal.w * bw;
-                        varSum += hMeta.x * bw;
+                        if (bw < 1e-4) continue; // 静止相机零权重剪枝：4 次历史访存直降为 1 次！
+                        int2 tc = clamp(baseTc + int2(ox, oy), int2(0, 0), extent - 1);
+                        float pZ;
+                        float2 pOctN;
+                        UnpackVisGeom(rtInputU1.Load(int3(tc, 0)), pZ, pOctN);
+                        if (pZ <= 0.0 || abs(pZ - viewDist) > depthTol) continue;
+                        float3 prevN = DecodeOctNormal(pOctN);
+                        if (dot(currN, prevN) < 0.85) continue;
+                        float pAo, pSh, pVar, pPen, pLen;
+                        UnpackVisHist(rtInputU0.Load(int3(tc, 0)), pAo, pSh, pVar, pPen, pLen);
+                        if (pLen < 0.5) continue;
+                        histSum += float2(pAo, pSh) * bw;
+                        lenSum += pLen * bw;
+                        varSum += pVar * bw;
+                        penHistMax = max(penHistMax, pPen);
                         wSum += bw;
                     }
                 }
                 if (wSum > 0.05)
                 {
                     float2 prevVis = clamp(histSum / wSum, clampMin, clampMax);
-                    histLen = min(24.0, (lenSum / wSum) + 1.0);
-                    float alpha = max(1.0 / histLen, 1.0 - clamp(rtTemporalParams.x, 0.0, 0.95));
-                    accum = lerp(prevVis, curr.xy, alpha);
-                    float2 diff = curr.xy - accum;
+                    histLen = min(15.0, (lenSum / wSum) + 1.0);
+                    float alpha = max(1.0 / histLen, 1.0 - clamp(rtTemporalParams.x, 0.0, 0.93));
+                    accum = lerp(prevVis, currVis, alpha);
+                    float2 diff = currVis - accum;
                     combinedVar = lerp(varSum / wSum, max(diff.x * diff.x, diff.y * diff.y), max(alpha, 0.15));
+                    if (accum.y < 0.992 || sigma.y > 0.015)
+                        maxPenumbra = max(maxPenumbra, penHistMax * 0.92);
                 }
             }
         }
     }
 
-    rtOutA[pixel] = float4(accum, curr.z, histLen);
-    rtOutB[pixel] = float4(combinedVar, maxPenumbra, currOctN);
+    rtOutU0[pixel] = PackVisHist(accum.x, accum.y, combinedVar, maxPenumbra, histLen);
+    rtOutU1[pixel] = PackVisGeom(viewDist, currOctN);
+}
+
+void WriteVisFinal(int2 pixel, float2 vis, uint visScale)
+{
+    int2 fullExtent = int2(rtViewport.xy);
+    float aoOut = saturate(vis.x);
+    float shOut = rtFlags.y != 0u ? saturate(lerp(1.0, vis.y, saturate(rtStrengths.x))) : saturate(vis.y);
+    float2 outVal = float2(aoOut, shOut);
+    if (visScale <= 1u)
+    {
+        if (all(pixel < fullExtent))
+            rtVisibilityOut[pixel] = outVal;
+        return;
+    }
+    int scaleI = int(visScale);
+    [loop] for (uint sy = 0u; sy < visScale; ++sy)
+        [loop] for (uint sx = 0u; sx < visScale; ++sx)
+        {
+            int2 dst = pixel * scaleI + int2(int(sx), int(sy));
+            if (all(dst < fullExtent))
+                rtVisibilityOut[dst] = outVal;
+        }
 }
 
 [numthreads(8, 8, 1)]
@@ -772,43 +893,36 @@ void CSATrousVisibility(uint3 dispatchId : SV_DispatchThreadID)
     int2 extent = int2(rtPassParams.yz);
     if (any(pixel >= extent)) return;
 
-    float4 center = rtInputA.Load(int3(pixel, 0));
+    uint centerPacked = rtInputU0.Load(int3(pixel, 0));
+    float cAo, cSh, variance, penumbra, histLen;
+    UnpackVisHist(centerPacked, cAo, cSh, variance, penumbra, histLen);
+    float centerZ;
+    float2 centerOctN;
+    UnpackVisGeom(rtInputU1.Load(int3(pixel, 0)), centerZ, centerOctN);
     uint visScale = max(1u, rtExtraFlags.z);
-    int2 fullExtent = int2(rtViewport.xy);
-    if (center.z <= 0.0)
+
+    if (centerZ <= 0.0)
     {
-        rtOutA[pixel] = center;
-        if (rtPassParams.w == 2u)
-        {
-            float2 outVis = saturate(center.xy);
-            [loop] for (uint sy = 0u; sy < visScale; ++sy)
-            {
-                [loop] for (uint sx = 0u; sx < visScale; ++sx)
-                {
-                    int2 dst = pixel * int(visScale) + int2(int(sx), int(sy));
-                    if (all(dst < fullExtent))
-                        rtVisibilityOut[dst] = outVis;
-                }
-            }
-        }
+        if (rtPassParams.w < 2u)
+            rtOutU0[pixel] = centerPacked;
+        else
+            WriteVisFinal(pixel, float2(cAo, cSh), visScale);
         return;
     }
 
-    float3 centerN = DecodeOctNormal(sceneNormal.Load(int3(VisToFullPixel(pixel), 0)));
-    float4 meta = rtInputB.Load(int3(pixel, 0));
-    float variance = max(1e-5, meta.x);
-    float penumbra = meta.y;
-    float histLen = max(1.0, center.w);
+    float3 centerN = DecodeOctNormal(centerOctN);
+    variance = max(1e-5, variance);
+    histLen = max(1.0, histLen);
 
     int stepSize = max(1, int(rtPassParams.x));
-    // 接触阴影（penumbra 接近 0 且时域已收敛）自动收窄滤波核，保持根部锐利边缘。
     float kernelScale = (penumbra < 0.02 && histLen > 6.0 && rtFlags.z == 0u) ? 0.0 : 1.0;
-    float2 sum = center.xy * (6.0 / 16.0) * (6.0 / 16.0);
+    float2 centerVis = float2(cAo, cSh);
+    float2 sum = centerVis * ((6.0 / 16.0) * (6.0 / 16.0));
     float wSum = (6.0 / 16.0) * (6.0 / 16.0);
 
     if (kernelScale > 0.0)
     {
-        float sigmaZ = max(0.02, center.z * 0.01 * float(stepSize));
+        float sigmaZ = max(0.02, centerZ * 0.01 * float(stepSize));
         float sigmaV = max(0.08, (2.5 + 3.0 * penumbra) * sqrt(variance) + (histLen < 4.0 ? 0.25 : 0.0));
         const float kw[5] = { 1.0 / 16.0, 4.0 / 16.0, 6.0 / 16.0, 4.0 / 16.0, 1.0 / 16.0 };
 
@@ -820,46 +934,70 @@ void CSATrousVisibility(uint3 dispatchId : SV_DispatchThreadID)
                 int2 q = pixel + int2(ox, oy) * stepSize;
                 if (any(q < 0) || any(q >= extent)) continue;
 
-                float4 qVal = rtInputA.Load(int3(q, 0));
-                if (qVal.z <= 0.0) continue;
-                float3 qN = DecodeOctNormal(sceneNormal.Load(int3(VisToFullPixel(q), 0)));
+                float qZ;
+                float2 qOctN;
+                UnpackVisGeom(rtInputU1.Load(int3(q, 0)), qZ, qOctN);
+                if (qZ <= 0.0) continue;
+                float3 qN = DecodeOctNormal(qOctN);
                 float cosN = saturate(dot(centerN, qN));
                 if (cosN < 0.75) continue;
 
-                float wN = pow(cosN, 32.0);
-                float dz = abs(qVal.z - center.z) / sigmaZ;
-                float wZ = exp(-0.5 * dz * dz);
-                float dv = max(abs(qVal.x - center.x), abs(qVal.y - center.y) / max(0.25, 0.25 + penumbra));
-                float wV = exp(-dv / sigmaV);
+                float qAo, qSh, qVar, qPen, qLen;
+                UnpackVisHist(rtInputU0.Load(int3(q, 0)), qAo, qSh, qVar, qPen, qLen);
+
+                float c2 = cosN * cosN;
+                float c4 = c2 * c2;
+                float c8 = c4 * c4;
+                float c16 = c8 * c8;
+                float wN = c16 * c16;
+                float dz = abs(qZ - centerZ) / sigmaZ;
+                float wZ = exp2(-0.72134752 * dz * dz);
+                float dv = max(abs(qAo - cAo), abs(qSh - cSh) / max(0.25, 0.25 + penumbra));
+                float wV = exp2(-1.44269504 * (dv / sigmaV));
                 float w = kw[ox + 2] * kw[oy + 2] * wN * wZ * wV;
-                sum += qVal.xy * w;
+                sum += float2(qAo, qSh) * w;
                 wSum += w;
             }
         }
     }
 
     float2 filtered = sum / max(1e-6, wSum);
-    rtOutA[pixel] = float4(filtered, center.z, center.w);
-    if (rtPassParams.w == 2u)
-    {
-        float outAo = saturate(filtered.x);
-        float outShadow = rtFlags.y != 0u ? saturate(lerp(1.0, filtered.y, saturate(rtStrengths.x))) : saturate(filtered.y);
-        float2 outVis = float2(outAo, outShadow);
-        [loop] for (uint sy = 0u; sy < visScale; ++sy)
-        {
-            [loop] for (uint sx = 0u; sx < visScale; ++sx)
-            {
-                int2 dst = pixel * int(visScale) + int2(int(sx), int(sy));
-                if (all(dst < fullExtent))
-                    rtVisibilityOut[dst] = outVis;
-            }
-        }
-    }
+    if (rtPassParams.w < 2u)
+        rtOutU0[pixel] = PackVisHist(filtered.x, filtered.y, variance, penumbra, histLen);
+    else
+        WriteVisFinal(pixel, filtered, visScale);
 }
 
 // ============================================================================
 // 阶段 2：半分辨率硬件光追反射 (VNDF) 与全局漫反射间接光 (RTGI) + SVGF 降噪
 // ============================================================================
+
+float3 ReconstructSpecRayDir(int2 halfPixel, uint frameIdx, float3 viewDir, float3 worldNormal, float rough)
+{
+    if (rough < 0.06) return reflect(-viewDir, worldNormal);
+    float3 t, b;
+    BuildOrthonormalBasis(worldNormal, t, b);
+    float3 vLocal = float3(dot(viewDir, t), dot(viewDir, b), max(1e-4, dot(viewDir, worldNormal)));
+    float2 uSpec = SampleSequence2D(uint2(halfPixel), frameIdx, 2u);
+    float3 hLocal = SampleGgxVndf(vLocal, rough * rough, uSpec);
+    float3 hWorld = SafeUnit(t * hLocal.x + b * hLocal.y + worldNormal * hLocal.z, worldNormal);
+    float3 reflDir = reflect(-viewDir, hWorld);
+    return (dot(reflDir, worldNormal) <= 0.005) ? reflect(-viewDir, worldNormal) : reflDir;
+}
+
+float EvalGgxVndfPdf(float3 V, float3 N, float alpha, float3 L)
+{
+    float ndv = dot(N, V);
+    float ndl = dot(N, L);
+    if (ndv <= 1e-4 || ndl <= 1e-4) return 0.0;
+    float3 H = SafeUnit(V + L, N);
+    float ndh = saturate(dot(N, H));
+    float a2 = max(1e-5, alpha * alpha);
+    float denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    float D = a2 / max(1e-8, Pi * denom * denom);
+    float gDenom = ndv + sqrt(a2 + (1.0 - a2) * ndv * ndv);
+    return D / max(1e-6, 2.0 * gDenom);
+}
 
 [numthreads(8, 8, 1)]
 void CSTraceIndirect(uint3 dispatchId : SV_DispatchThreadID)
@@ -874,6 +1012,7 @@ void CSTraceIndirect(uint3 dispatchId : SV_DispatchThreadID)
     {
         rtOutA[halfPixel] = 0.0;
         rtOutB[halfPixel] = 0.0;
+        rtOutC[halfPixel] = float4(2.0, 2.0, 2.0, 2.0);
         rtVisibilityOut[halfPixel] = float2(rtTracingParams.y, rtTracingParams.y);
         return;
     }
@@ -883,6 +1022,7 @@ void CSTraceIndirect(uint3 dispatchId : SV_DispatchThreadID)
     {
         rtOutA[halfPixel] = 0.0;
         rtOutB[halfPixel] = 0.0;
+        rtOutC[halfPixel] = float4(2.0, 2.0, 2.0, 2.0);
         rtVisibilityOut[halfPixel] = float2(rtTracingParams.y, rtTracingParams.y);
         return;
     }
@@ -903,32 +1043,19 @@ void CSTraceIndirect(uint3 dispatchId : SV_DispatchThreadID)
 
     float specHitT = rtTracingParams.y;
     float4 specOut = float4(0.0, 0.0, 0.0, -1.0);
+    float2 specHitOct = float2(2.0, 2.0); // > 1.5 哨兵表示未命中几何（天空/无效）
     if (rtIndirectFlags.x != 0u && rough <= rtTracingParams.w)
     {
-        float3 reflDir;
-        if (rough < 0.06)
-        {
-            reflDir = reflect(-viewDir, worldNormal);
-        }
-        else
-        {
-            float3 t, b;
-            BuildOrthonormalBasis(worldNormal, t, b);
-            float3 vLocal = float3(dot(viewDir, t), dot(viewDir, b), max(1e-4, dot(viewDir, worldNormal)));
-            float2 uSpec = SampleSequence2D(uint2(halfPixel), rtFlags.x, 2u);
-            float alpha = rough * rough;
-            float3 hLocal = SampleGgxVndf(vLocal, alpha, uSpec);
-            float3 hWorld = SafeUnit(t * hLocal.x + b * hLocal.y + worldNormal * hLocal.z, worldNormal);
-            reflDir = reflect(-viewDir, hWorld);
-            if (dot(reflDir, worldNormal) <= 0.005)
-                reflDir = reflect(-viewDir, worldNormal);
-        }
-        float4 tracedSpec = EvaluateSceneRay(rayOrigin, reflDir, rtTracingParams.y, rough, true, uRis.x, false, specHitT);
+        float3 reflDir = ReconstructSpecRayDir(halfPixel, rtFlags.x, viewDir, worldNormal, rough);
+        float3 specHitN = 0.0;
+        float4 tracedSpec = EvaluateSceneRay(rayOrigin, reflDir, rtTracingParams.y, rough, true, uRis.x, false, specHitT, specHitN);
         float3 envBase = rtSkyZenith.w > 0.0 ? EvaluateEnvironmentOrSky(reflDir, rough) : float3(0.0, 0.0, 0.0);
         float3 specDeltaOrRad = rtSkyZenith.w > 0.0
             ? (tracedSpec.w > 0.5 ? max(tracedSpec.rgb - envBase, -envBase) : float3(0.0, 0.0, 0.0))
             : tracedSpec.rgb;
         specOut = float4(clamp(specDeltaOrRad, -32.0, 64.0), viewDist);
+        if (tracedSpec.w > 0.5)
+            specHitOct = EncodeOctNormal(specHitN);
     }
     else
     {
@@ -937,19 +1064,366 @@ void CSTraceIndirect(uint3 dispatchId : SV_DispatchThreadID)
 
     float giHitT = rtTracingParams.y * 0.5;
     float4 giOut = float4(0.0, 0.0, 0.0, viewDist);
+    float2 giHitOct = float2(2.0, 2.0); // > 1.5 哨兵表示未命中有效几何（天空）
     if (rtIndirectFlags.y != 0u)
     {
         float2 uGi = SampleSequence2D(uint2(halfPixel), rtFlags.x, 3u);
         float3 giDir = SampleCosineHemisphere(uGi, worldNormal);
-        float4 tracedGi = EvaluateSceneRay(rayOrigin, giDir, rtTracingParams.y * 0.5, 0.75, true, uRis.y, sparseUpdate, giHitT);
+        float3 giHitN = 0.0;
+        float4 tracedGi = EvaluateSceneRay(rayOrigin, giDir, rtTracingParams.y * 0.5, 0.75, true, uRis.y, sparseUpdate, giHitT, giHitN);
         // 仅当命中附近表面时计入额外反弹漫反射，避免与已有天空/IBL 环境漫反射重复叠加。
         float3 bounceIrradiance = tracedGi.w > 0.5 ? tracedGi.rgb : float3(0.0, 0.0, 0.0);
         giOut = float4(min(max(bounceIrradiance, 0.0), 32.0), viewDist);
+        if (tracedGi.w > 0.5)
+            giHitOct = EncodeOctNormal(giHitN);
     }
 
     rtOutA[halfPixel] = specOut;
     rtOutB[halfPixel] = giOut;
+    rtOutC[halfPixel] = float4(giHitOct, specHitOct);
     rtVisibilityOut[halfPixel] = float2(specHitT, giHitT);
+}
+
+// ============================================================================
+// 升级 ②：单帧无偏 Pairwise-MIS 4 邻域空间 ReSTIR GI 复用（零历史拖尾、严格能量守恒）
+// ============================================================================
+float EvaluateGiGeometryFactor(float3 origin, float3 normal, float3 hitPos, float3 hitNormal, out float3 outDir, out float outDist)
+{
+    float3 v = hitPos - origin;
+    float d2 = dot(v, v);
+    if (d2 < 1e-4)
+    {
+        outDir = normal;
+        outDist = 0.0;
+        return 0.0;
+    }
+    float invD = rsqrt(d2);
+    outDir = v * invD;
+    outDist = d2 * invD;
+    float cosS = dot(normal, outDir);
+    float cosH = dot(hitNormal, -outDir);
+    if (cosS <= 0.002 || cosH <= 0.002) return 0.0;
+    return (cosS * cosH) / max(d2, 1e-4);
+}
+
+[numthreads(8, 8, 1)]
+void CSReuseIndirectGI(uint3 dispatchId : SV_DispatchThreadID)
+{
+    int2 halfPixel = int2(dispatchId.xy);
+    int2 extent = int2(rtPassParams.yz);
+    if (any(halfPixel >= extent)) return;
+
+    uint reuseMask = rtPassParams.w;
+    bool doGi = (reuseMask & 1u) != 0u;
+    bool doSpec = (reuseMask & 2u) != 0u;
+
+    float4 selfSpec = rtInputA.Load(int3(halfPixel, 0));
+    float zI = selfSpec.w;
+    if (zI <= 0.0)
+    {
+        if (doGi) rtOutA[halfPixel] = 0.0;
+        if (doSpec) rtOutB[halfPixel] = 0.0;
+        return;
+    }
+
+    float3 selfGi = rtInputB.Load(int3(halfPixel, 0)).rgb;
+    float4 selfRes = rtInputC.Load(int3(halfPixel, 0));
+    float2 selfHit2 = rtInputRgA.Load(int3(halfPixel, 0));
+    float selfSpecHitT = selfHit2.x;
+    float selfHitT = selfHit2.y;
+    float selfLum = Luminance(selfGi);
+
+    int2 fullPxI = HalfToFullPixel(halfPixel, rtFlags.x);
+    float dI = sceneDepth.Load(int3(fullPxI, 0));
+    if (dI >= 1.0)
+    {
+        if (doGi) rtOutA[halfPixel] = float4(selfGi, 0.0);
+        if (doSpec) rtOutB[halfPixel] = selfSpec;
+        return;
+    }
+    float3 xI = WorldPosFromView(ViewPosAt(FullUv(fullPxI), dI));
+    float3 nI = DecodeOctNormal(sceneNormal.Load(int3(fullPxI, 0)));
+    float3 oI = xI + nI * max(rtTracingParams.z, zI * 0.0015);
+
+    float2 uRot = SampleSequence2D(uint2(halfPixel), rtFlags.x, 5u);
+    float2 uPick = SampleSequence2D(uint2(halfPixel), rtFlags.x, 6u);
+    float theta0 = uRot.x * (2.0 * Pi);
+    float radJitter = 0.78 + 0.36 * uRot.y;
+
+    // 1) 无偏 Pairwise-MIS 4 邻域空间 ReSTIR GI 复用 -> rtOutA (giReused)
+    if (doGi)
+    {
+        bool hasSelfHit = (selfRes.x <= 1.5 && selfHitT > 0.004 && selfLum > 1e-6);
+        float3 selfDir = hasSelfHit ? SampleCosineHemisphere(SampleSequence2D(uint2(halfPixel), rtFlags.x, 3u), nI) : nI;
+        float3 selfHitN = hasSelfHit ? DecodeOctNormal(selfRes.xy) : -nI;
+        float3 selfHitPos = oI + selfDir * selfHitT;
+        float gSelfAtI = hasSelfHit
+            ? ((saturate(dot(nI, selfDir)) * saturate(dot(selfHitN, -selfDir))) / max(selfHitT * selfHitT, 1e-4))
+            : 0.0;
+
+        float rng = uPick.x;
+        static const float Radii[4] = { 2.5, 4.5, 6.5, 8.5 };
+        int validNeighbors = 0;
+        float mcSum = 0.0;
+        float nbrRawWSum = 0.0;
+
+        float3 chosenGi = 0.0;
+        float chosenLum = 0.0;
+        float3 chosenHitPos = 0.0;
+        float3 chosenHitN = nI;
+        float chosenHitT = 0.0;
+
+        [unroll] for (int k = 0; k < 4; ++k)
+        {
+            float ang = theta0 + float(k) * (Pi * 0.5 + 0.37);
+            float r = Radii[k] * radJitter;
+            int2 q = halfPixel + int2(round(float2(cos(ang), sin(ang)) * r));
+            if (any(q < 0) || any(q >= extent) || all(q == halfPixel)) continue;
+
+            float zJ = rtInputA.Load(int3(q, 0)).w;
+            if (zJ <= 0.0) continue;
+            float depthTol = max(0.06, min(zI, zJ) * 0.05);
+            if (abs(zJ - zI) > depthTol) continue;
+
+            int2 fullPxJ = HalfToFullPixel(q, rtFlags.x);
+            float dJ = sceneDepth.Load(int3(fullPxJ, 0));
+            if (dJ >= 1.0) continue;
+            float3 nJ = DecodeOctNormal(sceneNormal.Load(int3(fullPxJ, 0)));
+            if (dot(nI, nJ) < 0.80) continue;
+
+            float3 xJ = WorldPosFromView(ViewPosAt(FullUv(fullPxJ), dJ));
+            float3 oJ = xJ + nJ * max(rtTracingParams.z, zJ * 0.0015);
+            validNeighbors += 1;
+
+            if (hasSelfHit && gSelfAtI > 1e-10)
+            {
+                float3 tmpDir;
+                float tmpDist;
+                float gSelfAtJ = EvaluateGiGeometryFactor(oJ, nJ, selfHitPos, selfHitN, tmpDir, tmpDist);
+                mcSum += gSelfAtI / max(gSelfAtI + gSelfAtJ, 1e-12);
+            }
+
+            float4 resJ = rtInputC.Load(int3(q, 0));
+            if (resJ.x > 1.5) continue;
+            float3 giJ = rtInputB.Load(int3(q, 0)).rgb;
+            float lumJ = Luminance(giJ);
+            if (lumJ <= 1e-6) continue;
+            float hitTJ = rtInputRgA.Load(int3(q, 0)).y;
+            if (hitTJ <= 0.004) continue;
+
+            float3 dirJ = SampleCosineHemisphere(SampleSequence2D(uint2(q), rtFlags.x, 3u), nJ);
+            float3 hitNJ = DecodeOctNormal(resJ.xy);
+            float3 hitPosJ = oJ + dirJ * hitTJ;
+            float gJAtJ = (saturate(dot(nJ, dirJ)) * saturate(dot(hitNJ, -dirJ))) / max(hitTJ * hitTJ, 1e-4);
+            if (gJAtJ <= 1e-10) continue;
+
+            float3 dirItoJ;
+            float distItoJ;
+            float gJAtI = EvaluateGiGeometryFactor(oI, nI, hitPosJ, hitNJ, dirItoJ, distItoJ);
+            if (gJAtI <= 1e-10) continue;
+
+            float wJ = lumJ * (gJAtI / max(gJAtJ + gJAtI, 1e-12));
+            nbrRawWSum += wJ;
+            rng = frac(rng * 1.6180339 + 0.3173);
+            if (rng * nbrRawWSum < wJ)
+            {
+                chosenGi = giJ;
+                chosenLum = lumJ;
+                chosenHitPos = hitPosJ;
+                chosenHitN = hitNJ;
+                chosenHitT = hitTJ;
+            }
+        }
+
+        if (validNeighbors == 0)
+        {
+            rtOutA[halfPixel] = float4(selfGi, 0.0);
+        }
+        else
+        {
+            float invK = 1.0 / float(validNeighbors);
+            float wSelf = hasSelfHit ? ((mcSum * invK) * selfLum) : 0.0;
+            float wNbr = nbrRawWSum * invK;
+            float wTotal = wSelf + wNbr;
+            if (wTotal <= 1e-7)
+            {
+                rtOutA[halfPixel] = 0.0;
+            }
+            else if (uPick.y * wTotal < wSelf)
+            {
+                float3 outGi = min(selfGi * (wTotal / max(selfLum, 1e-7)), 32.0);
+                rtOutA[halfPixel] = float4(outGi, 0.0);
+            }
+            else
+            {
+                float3 safeTarget = chosenHitPos + chosenHitN * max(0.008, chosenHitT * 0.0025);
+                float3 toTarget = safeTarget - oI;
+                float distSq = dot(toTarget, toTarget);
+                if (distSq <= 1e-4)
+                {
+                    rtOutA[halfPixel] = 0.0;
+                }
+                else
+                {
+                    float dist = sqrt(distSq);
+                    float3 shadowDir = toTarget / dist;
+                    float maxT = max(0.004, dist * 0.992 - 0.005);
+                    if (TraceAnyHitShadow(oI, shadowDir, maxT))
+                        rtOutA[halfPixel] = 0.0;
+                    else
+                        rtOutA[halfPixel] = float4(min(chosenGi * (wTotal / max(chosenLum, 1e-7)), 32.0), 0.0);
+                }
+            }
+        }
+    }
+
+    // 2) 满配方案 B：4 邻域自归一化 Pairwise-MIS GGX 镜面空间复用（三维视差重连 + 可见性防漏光）-> rtOutB (specReused)
+    if (doSpec)
+    {
+        float matAI = sceneMaterial.Load(int3(fullPxI, 0)).a;
+        uint codeI = matAI >= 0.0 ? uint(round(matAI)) : 16u;
+        float roughI = max(0.045, float(codeI % 32u) / 31.0);
+        if (rtIndirectFlags.x == 0u || matAI < 0.0 || roughI < 0.065 || roughI > rtTracingParams.w)
+        {
+            rtOutB[halfPixel] = selfSpec;
+            return;
+        }
+
+        float3 cameraWorld = mul(rtWorldFromView, float4(0.0, 0.0, 0.0, 1.0)).xyz;
+        float3 vI = SafeUnit(cameraWorld - xI, nI);
+        float alphaI = roughI * roughI;
+        float3 selfSpecDir = ReconstructSpecRayDir(halfPixel, rtFlags.x, vI, nI, roughI);
+        bool hasSelfSpecHit = (selfRes.z <= 1.5 && selfSpecHitT > 0.004);
+        float3 selfSpecHitN = hasSelfSpecHit ? DecodeOctNormal(selfRes.zw) : -selfSpecDir;
+        float3 selfSpecHitPos = oI + selfSpecDir * selfSpecHitT;
+        float pSelfSaI = EvalGgxVndfPdf(vI, nI, alphaI, selfSpecDir);
+        float pSelfAreaI = hasSelfSpecHit
+            ? (pSelfSaI * saturate(dot(selfSpecHitN, -selfSpecDir)) / max(selfSpecHitT * selfSpecHitT, 1e-4))
+            : pSelfSaI;
+
+        static const float SpecRingMul[4] = { 0.55, 0.85, 1.15, 1.45 };
+        float baseSpecR = clamp(roughI * 18.0, 1.35, 6.0) * radJitter;
+
+        int validSpecNbrs = 0;
+        float selfMisSum = 0.0;
+        float3 nbrSpecSum = 0.0;
+        float nbrWSum = 0.0;
+
+        [unroll] for (int k = 0; k < 4; ++k)
+        {
+            float ang = theta0 + 1.0472 + float(k) * (Pi * 0.5 + 0.37);
+            float r = baseSpecR * SpecRingMul[k];
+            int2 q = halfPixel + int2(round(float2(cos(ang), sin(ang)) * r));
+            if (any(q < 0) || any(q >= extent) || all(q == halfPixel)) continue;
+
+            float4 qSpec = rtInputA.Load(int3(q, 0));
+            float zJ = qSpec.w;
+            if (zJ <= 0.0 || abs(zJ - zI) > max(0.12, 0.22 * zI)) continue;
+
+            int2 fullPxJ = HalfToFullPixel(q, rtFlags.x);
+            float dJ = sceneDepth.Load(int3(fullPxJ, 0));
+            if (dJ >= 1.0) continue;
+            float matAJ = sceneMaterial.Load(int3(fullPxJ, 0)).a;
+            if (matAJ < 0.0) continue;
+            float roughJ = max(0.045, float(uint(round(matAJ)) % 32u) / 31.0);
+            if (abs(roughI - roughJ) > 0.08) continue;
+
+            float3 nJ = DecodeOctNormal(sceneNormal.Load(int3(fullPxJ, 0)));
+            if (dot(nI, nJ) < 0.92) continue;
+
+            float3 xJ = WorldPosFromView(ViewPosAt(FullUv(fullPxJ), dJ));
+            if (abs(dot(nI, xJ - xI)) > max(0.025, 0.02 * zI)) continue;
+
+            float3 oJ = xJ + nJ * max(rtTracingParams.z, zJ * 0.0015);
+            float3 vJ = SafeUnit(cameraWorld - xJ, nJ);
+            float alphaJ = roughJ * roughJ;
+            float3 dirJ = ReconstructSpecRayDir(q, rtFlags.x, vJ, nJ, roughJ);
+            float4 resJ = rtInputC.Load(int3(q, 0));
+            float hitTSpecJ = rtInputRgA.Load(int3(q, 0)).x;
+            bool hasHitJ = (resJ.z <= 1.5 && hitTSpecJ > 0.004);
+
+            float pI = 0.0, pJ = 0.0;
+            if (hasHitJ)
+            {
+                float3 hitNJ = DecodeOctNormal(resJ.zw);
+                float3 hitPosJ = oJ + dirJ * hitTSpecJ;
+                float3 toHit = hitPosJ - oI;
+                float distI = length(toHit);
+                if (distI <= 0.004) continue;
+                float3 dirItoJ = toHit / distI;
+                float cosNI = dot(nI, dirItoJ);
+                float cosHI = dot(hitNJ, -dirItoJ);
+                float cosHJ = dot(hitNJ, -dirJ);
+                if (cosNI <= 0.005 || cosHI <= 0.002 || cosHJ <= 0.002) continue;
+                pJ = EvalGgxVndfPdf(vJ, nJ, alphaJ, dirJ) * cosHJ / max(hitTSpecJ * hitTSpecJ, 1e-4);
+                pI = EvalGgxVndfPdf(vI, nI, alphaI, dirItoJ) * cosHI / max(distI * distI, 1e-4);
+                if (pI <= 1e-7 || pJ <= 1e-7) continue;
+
+                float3 safeT = hitPosJ + hitNJ * max(0.008, hitTSpecJ * 0.0025);
+                float3 toS = safeT - oI;
+                float dS = length(toS);
+                if (dS > 0.008 && TraceAnyHitShadow(oI, toS / dS, max(0.004, dS * 0.992 - 0.005)))
+                    continue;
+            }
+            else
+            {
+                pJ = EvalGgxVndfPdf(vJ, nJ, alphaJ, dirJ);
+                pI = EvalGgxVndfPdf(vI, nI, alphaI, dirJ);
+                if (pI <= 1e-6 || pJ <= 1e-6) continue;
+                if (hasSelfSpecHit && TraceAnyHitShadow(oI, dirJ, rtTracingParams.y))
+                    continue;
+            }
+
+            float pSelfAtJ = 0.0;
+            if (hasSelfSpecHit)
+            {
+                float3 toSelfFromJ = selfSpecHitPos - oJ;
+                float distJ = length(toSelfFromJ);
+                if (distJ > 0.004)
+                {
+                    float3 dirJtoSelf = toSelfFromJ / distJ;
+                    float cosHJ2 = dot(selfSpecHitN, -dirJtoSelf);
+                    if (dot(nJ, dirJtoSelf) > 0.005 && cosHJ2 > 0.002)
+                        pSelfAtJ = EvalGgxVndfPdf(vJ, nJ, alphaJ, dirJtoSelf) * cosHJ2 / max(distJ * distJ, 1e-4);
+                }
+            }
+            else
+            {
+                pSelfAtJ = EvalGgxVndfPdf(vJ, nJ, alphaJ, selfSpecDir);
+            }
+
+            validSpecNbrs += 1;
+            selfMisSum += (pSelfAreaI > 1e-10) ? (pSelfAreaI / max(pSelfAreaI + pSelfAtJ, 1e-12)) : 0.5;
+            float wPair = pI / max(pI + pJ, 1e-12);
+            nbrSpecSum += qSpec.rgb * wPair;
+            nbrWSum += wPair;
+        }
+
+        if (validSpecNbrs > 0)
+        {
+            float invKs = 1.0 / float(validSpecNbrs);
+            float wSelf = selfMisSum * invKs;
+            float wNbr = nbrWSum * invKs;
+            float3 reusedSpec = (selfSpec.rgb * wSelf + nbrSpecSum * invKs) / max(1e-6, wSelf + wNbr);
+            rtOutB[halfPixel] = float4(clamp(reusedSpec, -32.0, 64.0), zI);
+        }
+        else
+        {
+            rtOutB[halfPixel] = selfSpec;
+        }
+    }
+}
+
+float3 CompressSpecHdr(float3 c)
+{
+    float m = max(max(abs(c.r), abs(c.g)), abs(c.b));
+    return c / (1.0 + m);
+}
+
+float3 ExpandSpecHdr(float3 y)
+{
+    float m = max(max(abs(y.r), abs(y.g)), abs(y.b));
+    return y / max(1.0 - m, 1e-3);
 }
 
 [numthreads(8, 8, 1)]
@@ -983,6 +1457,8 @@ void CSTemporalIndirect(uint3 dispatchId : SV_DispatchThreadID)
 
     float3 specM1 = 0.0, specM2 = 0.0, giM1 = 0.0, giM2 = 0.0;
     float boxW = 0.0;
+    float minCos3x3 = 1.0;
+    float minSpecHit3x3 = max(currHitT.x, 0.005);
     [unroll] for (int dy = -1; dy <= 1; ++dy)
     {
         [unroll] for (int dx = -1; dx <= 1; ++dx)
@@ -991,11 +1467,20 @@ void CSTemporalIndirect(uint3 dispatchId : SV_DispatchThreadID)
             float4 sS = rtInputA.Load(int3(q, 0));
             float4 sG = rtInputB.Load(int3(q, 0));
             if (sS.w <= 0.0 || abs(sS.w - currSpec.w) > max(0.08, currSpec.w * 0.06)) continue;
-            specM1 += sS.rgb;
-            specM2 += sS.rgb * sS.rgb;
+            float3 sSpecComp = CompressSpecHdr(sS.rgb);
+            specM1 += sSpecComp;
+            specM2 += sSpecComp * sSpecComp;
             giM1 += sG.rgb;
             giM2 += sG.rgb * sG.rgb;
             boxW += 1.0;
+            if (dx != 0 || dy != 0)
+            {
+                int2 qFull = HalfToFullPixel(q, rtFlags.x);
+                float3 qN = DecodeOctNormal(sceneNormal.Load(int3(qFull, 0)));
+                minCos3x3 = min(minCos3x3, saturate(dot(currN, qN)));
+            }
+            float qSpecHit = rtInputRgA.Load(int3(q, 0)).x;
+            if (qSpecHit > 0.004) minSpecHit3x3 = min(minSpecHit3x3, qSpecHit);
         }
     }
     specM1 /= max(1.0, boxW);
@@ -1005,32 +1490,47 @@ void CSTemporalIndirect(uint3 dispatchId : SV_DispatchThreadID)
     float3 specStd = sqrt(max(0.0, specM2 - specM1 * specM1));
     float3 giStd = sqrt(max(0.0, giM2 - giM1 * giM1));
 
+    // 方案 A：表面曲率与粗糙度联合门控（平面光滑表面启用虚拟像点重投影，强曲面自动平滑回退表面重投影）
+    float flatFactor = saturate((minCos3x3 - 0.985) / 0.012) * saturate((0.55 - rough) / 0.35);
+
     float3 accumSpec = currSpec.rgb;
     float3 accumGi = currGi.rgb;
     float2 accumHitT = currHitT;
     float histLen = 1.0;
-    float varEst = max(Luminance(specStd), Luminance(giStd));
+    float varEst = max(Luminance(specStd) * 2.0, Luminance(giStd));
 
     if ((uint(round(rtTemporalParams.y)) & 2u) != 0u)
     {
+        float2 currUv = FullUv(fullPixel);
+        int2 halfScale = max(int2(1, 1), int2(round(rtViewport.xy * rtHalfViewport.zw)));
+        uint prevPhase = ((rtExtraFlags.y & 1u) != 0u) ? ((rtExtraFlags.y >> 2u) & 3u) : ((rtFlags.x - 1u) & 3u);
+        int2 prevSub = int2(int(prevPhase & 1u), int((prevPhase >> 1u) & 1u)) * (halfScale.x >= 4 ? 2 : 1);
+        float2 prevSubOff = (float2(prevSub) + 0.5) / float2(halfScale);
+
+        float3 hSpecSum = 0.0, hGiSum = 0.0;
+        float2 hHitSum = 0.0;
+        float hVarSum = 0.0, hLenSum = 0.0, wSum = 0.0;
+        float2 prevUv = currUv;
+        bool hasSurfUv = false;
+
         float4 prevClip = mul(rtPreviousClipFromWorld, float4(worldPos, 1.0));
         if (prevClip.w > 1e-6)
         {
-            float2 prevUv = prevClip.xy / prevClip.w * float2(0.5, -0.5) + 0.5;
+            prevUv = prevClip.xy / prevClip.w * float2(0.5, -0.5) + 0.5;
             if (all(prevUv >= 0.0) && all(prevUv < 1.0))
             {
-                float2 prevTexel = prevUv * float2(extent) - 0.5;
+                hasSurfUv = true;
+                float2 prevTexel = prevUv * float2(extent) - prevSubOff;
                 int2 baseTc = int2(floor(prevTexel));
                 float2 f = frac(prevTexel);
-                float3 hSpecSum = 0.0, hGiSum = 0.0;
-                float2 hHitSum = 0.0;
-                float hVarSum = 0.0, hLenSum = 0.0, wSum = 0.0;
                 float depthTol = max(0.08, currSpec.w * 0.08);
 
                 [unroll] for (int oy = 0; oy <= 1; ++oy)
                 {
                     [unroll] for (int ox = 0; ox <= 1; ++ox)
                     {
+                        float bw = (ox == 0 ? 1.0 - f.x : f.x) * (oy == 0 ? 1.0 - f.y : f.y);
+                        if (bw < 1e-4) continue;
                         int2 tc = clamp(baseTc + int2(ox, oy), int2(0, 0), extent - 1);
                         float4 pSpec = rtInputC.Load(int3(tc, 0));
                         if (pSpec.w <= 0.0 || abs(pSpec.w - currSpec.w) > depthTol) continue;
@@ -1039,27 +1539,100 @@ void CSTemporalIndirect(uint3 dispatchId : SV_DispatchThreadID)
                         if (dot(currN, prevN) < 0.82) continue;
                         float4 pGi = rtInputD.Load(int3(tc, 0));
                         float2 pHit = rtInputRgB.Load(int3(tc, 0));
-                        float bw = (ox == 0 ? 1.0 - f.x : f.x) * (oy == 0 ? 1.0 - f.y : f.y);
                         hSpecSum += pSpec.rgb * bw;
                         hGiSum += pGi.rgb * bw;
                         hHitSum += pHit * bw;
-                        hVarSum += max(0.0, pGi.w) * bw;
+                        hVarSum += max(0.0, pMom.w) * bw;
                         hLenSum += max(1.0, pMom.z) * bw;
                         wSum += bw;
                     }
                 }
-                if (wSum > 0.05)
+            }
+        }
+
+        // 方案 A：虚拟反射像点重投影（沿视线推进 surfaceDist + specHitT，匹配平面光滑反射的真实视差运动）
+        float3 hSpecVirt = 0.0;
+        float wSumV = 0.0;
+        float2 prevUvV = prevUv;
+        if (flatFactor > 0.05 && currHitT.x > 0.005 && rtIndirectFlags.x != 0u)
+        {
+            float3 cameraWorld = mul(rtWorldFromView, float4(0.0, 0.0, 0.0, 1.0)).xyz;
+            float3 surfVec = worldPos - cameraWorld;
+            float surfDist = length(surfVec);
+            float virtHitT = min(currHitT.x, minSpecHit3x3 * 1.35);
+            float3 virtWorldPos = cameraWorld + (surfVec / max(surfDist, 1e-4)) * (surfDist + virtHitT);
+            float4 prevClipV = mul(rtPreviousClipFromWorld, float4(virtWorldPos, 1.0));
+            if (prevClipV.w > 1e-6)
+            {
+                prevUvV = prevClipV.xy / prevClipV.w * float2(0.5, -0.5) + 0.5;
+                if (all(prevUvV >= 0.0) && all(prevUvV < 1.0))
                 {
-                    float specBlend = clamp(rtTemporalParams.x * lerp(0.68, 0.94, saturate(rough * 2.0)), 0.0, 0.90);
-                    float giBlend = clamp(rtTemporalParams.x, 0.0, 0.92);
-                    float3 clampedSpec = clamp(hSpecSum / wSum, specM1 - 1.5 * specStd, specM1 + 1.5 * specStd);
-                    float3 clampedGi = clamp(hGiSum / wSum, max(0.0, giM1 - 1.35 * giStd), giM1 + 1.35 * giStd);
-                    accumSpec = lerp(currSpec.rgb, clampedSpec, specBlend);
-                    accumGi = lerp(currGi.rgb, clampedGi, giBlend);
-                    accumHitT = lerp(currHitT, hHitSum / wSum, 0.70);
-                    varEst = lerp(varEst, hVarSum / wSum, 0.75);
-                    histLen = min(24.0, (hLenSum / wSum) + 1.0);
+                    float2 prevTexelV = prevUvV * float2(extent) - prevSubOff;
+                    int2 baseTcV = int2(floor(prevTexelV));
+                    float2 fV = frac(prevTexelV);
+                    float virtDepthTol = max(0.15, currSpec.w * 0.25);
+                    [unroll] for (int oy = 0; oy <= 1; ++oy)
+                    {
+                        [unroll] for (int ox = 0; ox <= 1; ++ox)
+                        {
+                            float bw = (ox == 0 ? 1.0 - fV.x : fV.x) * (oy == 0 ? 1.0 - fV.y : fV.y);
+                            if (bw < 1e-4) continue;
+                            int2 tcV = clamp(baseTcV + int2(ox, oy), int2(0, 0), extent - 1);
+                            float4 pSpecV = rtInputC.Load(int3(tcV, 0));
+                            if (pSpecV.w <= 0.0 || abs(pSpecV.w - currSpec.w) > virtDepthTol) continue;
+                            float3 prevNV = DecodeOctNormal(rtInputE.Load(int3(tcV, 0)).xy);
+                            if (dot(currN, prevNV) < 0.94) continue;
+                            hSpecVirt += pSpecV.rgb * bw;
+                            wSumV += bw;
+                        }
+                    }
                 }
+            }
+        }
+
+        bool useVirtSpec = (wSumV > 0.15 && flatFactor > 0.05);
+        if (wSum > 0.05 || useVirtSpec)
+        {
+            float3 prevSpecRaw = useVirtSpec
+                ? ((wSum > 0.05) ? lerp(hSpecSum / wSum, hSpecVirt / wSumV, flatFactor) : (hSpecVirt / wSumV))
+                : (hSpecSum / wSum);
+            float2 activeSpecUv = useVirtSpec ? prevUvV : (hasSurfUv ? prevUv : currUv);
+            float specMotion = length(activeSpecUv - currUv);
+            float motionCalm = saturate(1.0 - specMotion * 35.0);
+            float specBoxSigma = lerp(1.45, 2.25, motionCalm * flatFactor);
+
+            float3 prevSpecComp = CompressSpecHdr(prevSpecRaw);
+            float3 clampedSpecComp = clamp(prevSpecComp, specM1 - specBoxSigma * specStd, specM1 + specBoxSigma * specStd);
+            float spClampDelta = Luminance(abs(prevSpecComp - clampedSpecComp));
+            float spRefLum = Luminance(abs(specM1)) + 0.08;
+
+            float giClampDelta = 0.0;
+            float giRefLum = Luminance(giM1) + 0.12;
+            float3 clampedGi = currGi.rgb;
+            if (wSum > 0.05)
+            {
+                float3 prevGiAvg = hGiSum / wSum;
+                clampedGi = clamp(prevGiAvg, max(0.0, giM1 - 1.35 * giStd), giM1 + 1.35 * giStd);
+                giClampDelta = Luminance(abs(prevGiAvg - clampedGi));
+            }
+            float clampSeverity = saturate(max(giClampDelta / giRefLum, spClampDelta / spRefLum) - 0.35);
+
+            // 稳态光滑平面高光允许最高 0.915 累积（配合方案 B 等效 40+ SPP），动景/曲面/光突变瞬间自动回落零拖尾
+            float glossCalm = max(motionCalm * flatFactor, saturate(rough * 2.0));
+            float baseSpecBlend = clamp(lerp(0.70, 0.915, glossCalm) * (rtTemporalParams.x / 0.90), 0.0, 0.915);
+            float specBlend = baseSpecBlend * (1.0 - 0.65 * clampSeverity);
+            float3 accumSpecComp = lerp(CompressSpecHdr(currSpec.rgb), clampedSpecComp, specBlend);
+            accumSpec = clamp(ExpandSpecHdr(accumSpecComp), -32.0, 64.0);
+
+            if (wSum > 0.05)
+            {
+                float baseGiBlend = clamp(rtTemporalParams.x, 0.0, 0.92);
+                float giBlend = baseGiBlend * (1.0 - 0.70 * clampSeverity);
+                accumGi = lerp(currGi.rgb, clampedGi, giBlend);
+                accumHitT = lerp(currHitT, hHitSum / wSum, 0.70 * (1.0 - 0.5 * clampSeverity));
+                varEst = lerp(varEst, hVarSum / wSum, 0.75 * (1.0 - 0.5 * clampSeverity));
+                float rawNextLen = min(24.0, (hLenSum / wSum) + 1.0);
+                histLen = max(1.0, lerp(rawNextLen, 1.0, clampSeverity * 0.85));
             }
         }
     }
@@ -1182,36 +1755,58 @@ float4 PSComposite(float4 position : SV_POSITION) : SV_Target
 
     int2 halfExtent = int2(rtHalfViewport.xy);
     float2 halfRatio = rtHalfViewport.xy * rtViewport.zw;
-    float2 halfCoord = (float2(pixel) + 0.5) * halfRatio - 0.5;
+    int2 fullScale = max(int2(1, 1), int2(round(rtViewport.xy * rtHalfViewport.zw)));
+    uint phase = ((rtExtraFlags.y & 1u) != 0u) ? ((rtExtraFlags.y >> 2u) & 3u) : (rtFlags.x & 3u);
+    int2 sub = int2(int(phase & 1u), int((phase >> 1u) & 1u)) * (fullScale.x >= 4 ? 2 : 1);
+    float2 halfCoord = float2(pixel - sub) * halfRatio;
     int2 baseHalf = int2(floor(halfCoord));
 
     float3 upsampledSpec = 0.0;
     float3 upsampledGi = 0.0;
     float wSpecTotal = 0.0;
     float wGiTotal = 0.0;
+    float bestScore = 1e9;
+    float3 bestGi = 0.0;
+    float3 bestSpec = 0.0;
+    bool hasValidTap = false;
     float sigmaZ = max(0.03, viewDist * 0.02);
 
-    [unroll] for (int oy = -1; oy <= 2; ++oy)
+    // 紧致 2x2 包围双边升采样 + 最近几何回退（4 tap 替代 16 tap，零 pow() SFU 停顿，边缘更锐利）
+    [unroll] for (int oy = 0; oy <= 1; ++oy)
     {
-        [unroll] for (int ox = -1; ox <= 2; ++ox)
+        [unroll] for (int ox = 0; ox <= 1; ++ox)
         {
             int2 hc = clamp(baseHalf + int2(ox, oy), int2(0, 0), halfExtent - 1);
             float4 sSpec = rtInputA.Load(int3(hc, 0));
             if (sSpec.w <= 0.0) continue;
-            float4 sGi = rtInputB.Load(int3(hc, 0));
+            float3 sGi = rtInputB.Load(int3(hc, 0)).rgb;
 
-            int2 qFull = HalfToFullPixel(hc, rtFlags.x);
+            int2 qFull = min(hc * fullScale + sub, int2(rtViewport.xy) - 1);
             float3 qN = DecodeOctNormal(sceneNormal.Load(int3(qFull, 0)));
             float cosN = saturate(dot(worldNormal, qN));
+            float dz = abs(sSpec.w - viewDist) / sigmaZ;
+            float score = dz + (1.0 - cosN) * 8.0;
+            if (score < bestScore)
+            {
+                bestScore = score;
+                bestGi = sGi;
+                bestSpec = sSpec.rgb;
+                hasValidTap = true;
+            }
             if (cosN < 0.72) continue;
 
-            float dz = abs(sSpec.w - viewDist) / sigmaZ;
             float2 dxy = (float2(qFull) - float2(pixel)) * halfRatio;
-            float wSpatial = exp(-0.65 * dot(dxy, dxy) - 0.5 * dz * dz);
-            float wG = wSpatial * pow(cosN, 12.0);
-            float wS = wSpatial * pow(cosN, lerp(48.0, 12.0, saturate(rough)));
+            float wSpatial = exp2(-0.93775178 * dot(dxy, dxy) - 0.72134752 * dz * dz);
+            float c2 = cosN * cosN;
+            float c4 = c2 * c2;
+            float c12 = c4 * c4 * c4;
+            float c16 = c4 * c4;
+            c16 = c16 * c16;
+            float c48 = (c16 * c16) * c16;
+            float wG = wSpatial * c12;
+            float wS = wSpatial * lerp(c48, c12, saturate(rough));
 
-            upsampledGi += sGi.rgb * wG;
+            upsampledGi += sGi * wG;
             wGiTotal += wG;
             upsampledSpec += sSpec.rgb * wS;
             wSpecTotal += wS;
@@ -1221,18 +1816,20 @@ float4 PSComposite(float4 position : SV_POSITION) : SV_Target
     float3 result = baseHdr.rgb;
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), material.rgb, metal);
 
-    if (rtIndirectFlags.y != 0u && rtStrengths.w > 0.0 && metal < 1.0 && wGiTotal > 1e-5)
+    if (rtIndirectFlags.y != 0u && rtStrengths.w > 0.0 && metal < 1.0 && (wGiTotal > 1e-5 || hasValidTap))
     {
-        float3 giIrradiance = upsampledGi / wGiTotal;
+        float3 giIrradiance = (wGiTotal > 1e-5) ? (upsampledGi / wGiTotal) : bestGi;
         float3 diffuseBrdf = (1.0 - metal) * material.rgb * (1.0 - f0);
         result += rtStrengths.w * giIrradiance * diffuseBrdf;
     }
 
-    if (rtIndirectFlags.x != 0u && rtStrengths.z > 0.0 && rough <= rtTracingParams.w && wSpecTotal > 1e-5)
+    if (rtIndirectFlags.x != 0u && rtStrengths.z > 0.0 && rough <= rtTracingParams.w && (wSpecTotal > 1e-5 || hasValidTap))
     {
-        float3 specRad = upsampledSpec / wSpecTotal;
+        float3 specRad = (wSpecTotal > 1e-5) ? (upsampledSpec / wSpecTotal) : bestSpec;
         float2 ab = environmentBrdf.SampleLevel(linearClampSampler, float2(ndv, rough), 0.0).rg;
-        float3 specBrdf = (rtSkyZenith.w > 0.0) ? (f0 * ab.x + ab.y) : (f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0));
+        float om = 1.0 - ndv;
+        float om2 = om * om;
+        float3 specBrdf = (rtSkyZenith.w > 0.0) ? (f0 * ab.x + ab.y) : (f0 + (1.0 - f0) * (om2 * om2 * om));
         float roughFade = 1.0 - smoothstep(rtTracingParams.w * 0.75, rtTracingParams.w, rough);
         result += rtStrengths.z * roughFade * specRad * specBrdf;
     }

@@ -1,4 +1,4 @@
-"""将二期 PyTorch 检查点（间接光 FlareRtKpnNet + 可选可见性 FlareVisKpnNet）统一导出为 Flare Engine SENN2 紧凑二进制权重包。"""
+"""将 PyTorch 检查点（间接光 FlareRtKpnNet + 可选可见性 FlareVisKpnNet）统一导出为 Flare Engine SENN4 紧凑二进制权重包。"""
 import argparse
 import hashlib
 import json
@@ -10,7 +10,7 @@ import torch
 from model import FlareRtKpnNet
 from model_vis import FlareVisKpnNet
 
-MAGIC_V2 = b"SENN2\x00\x00\x00"
+MAGIC_V4 = b"SENN4\x00\x00\x00"
 
 IND_TENSORS = (
     ("conv_stem.weight", (24, 16, 2, 2)),
@@ -25,8 +25,8 @@ IND_TENSORS = (
     ("pw2.bias",         (1, 24, 1, 1)),
     ("dw3.weight",       (24, 1, 3, 3)),
     ("dw3.bias",         (1, 24, 1, 1)),
-    ("head.weight",      (26, 24, 1, 1)),
-    ("head.bias",        (1, 26, 1, 1)),
+    ("head.weight",      (28, 24, 1, 1)),
+    ("head.bias",        (1, 28, 1, 1)),
 )
 
 VIS_TENSORS = (
@@ -109,11 +109,14 @@ def main() -> None:
             append_tensor(payload, tensor_meta, export_name, sd_vis[local_name].detach().cpu().float().numpy(), expected_shape)
 
     meta = {
-        "schema": 2,
-        "arch": "flare-rt-convnext-kpn-v2",
+        "schema": 4,
+        "arch": "flare-rt-reblur-kpn-v4",
         "dtype": "float16",
+        "ind_out_channels": 28,
+        "vis_out_taps": 9,
         "enable_aniso": True,
         "enable_temp_gate": True,
+        "enable_luma_edge": True,
         "has_vis": has_vis,
         "payload_bytes": len(payload),
         "payload_sha256": hashlib.sha256(payload).hexdigest(),
@@ -121,7 +124,7 @@ def main() -> None:
     }
     meta_bytes = json.dumps(meta, indent=2).encode("utf-8")
 
-    out_bytes = bytearray(MAGIC_V2)
+    out_bytes = bytearray(MAGIC_V4)
     out_bytes.extend(struct.pack("<II", len(meta_bytes), len(tensor_meta)))
     out_bytes.extend(meta_bytes)
     pad = align_up(len(out_bytes), 256) - len(out_bytes)
@@ -132,7 +135,7 @@ def main() -> None:
     args.out.write_bytes(out_bytes)
 
     verify = args.out.read_bytes()
-    assert verify[:8] == MAGIC_V2
+    assert verify[:8] == MAGIC_V4
     jlen, tcnt = struct.unpack_from("<II", verify, 8)
     vmeta = json.loads(verify[16:16 + jlen].decode("utf-8"))
     pstart = align_up(16 + jlen, 256)
@@ -140,7 +143,7 @@ def main() -> None:
     assert tcnt == len(tensor_meta)
     assert len(vpayload) == vmeta["payload_bytes"]
     assert hashlib.sha256(vpayload).hexdigest() == vmeta["payload_sha256"]
-    print(f"[NeuralRt] Exported & verified SENN2 {args.out} ({len(verify):,} bytes, tensors={tcnt}, has_vis={has_vis}, sha256={vmeta['payload_sha256'][:16]}...)")
+    print(f"[NeuralRt] Exported & verified SENN4 {args.out} ({len(verify):,} bytes, tensors={tcnt}, has_vis={has_vis}, sha256={vmeta['payload_sha256'][:16]}...)")
 
 
 if __name__ == "__main__":

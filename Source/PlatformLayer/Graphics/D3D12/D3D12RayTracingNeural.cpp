@@ -27,15 +27,15 @@ namespace
 {
 using Json = nlohmann::json;
 
-constexpr char NeuralShaderMagic[8]{'S', 'E', 'N', 'N', 'S', 'H', 'D', '2'};
-constexpr char WeightFileMagicV2[8]{'S', 'E', 'N', 'N', '2', '\0', '\0', '\0'};
+constexpr char NeuralShaderMagic[8]{'S', 'E', 'N', 'N', 'S', 'H', 'D', '3'};
+constexpr char WeightFileMagicV4[8]{'S', 'E', 'N', 'N', '4', '\0', '\0', '\0'};
 constexpr std::size_t MaxNeuralFileBytes = 16 * 1024 * 1024;
-constexpr UINT64 WeightCbBytes = 16384ull; // 1024 * Half8 = 16 KiB 硬件常量缓存（全编译期立即数内联）
+constexpr UINT64 WeightCbBytes = 16384ull; // 1024 * Half8 = 16 KiB Root SRV StructuredBuffer<uint4> 权重缓冲
 
-constexpr UINT NeuralSrvCount = 11; // t0..t10
-constexpr UINT NeuralUavCount = 4;  // u0..u3
-constexpr UINT PassDescStride = NeuralSrvCount + NeuralUavCount; // 15 descriptors per dispatch
-constexpr UINT MaxNeuralPassesPerFrame = 9; // 4 Vis + 5 Ind
+constexpr UINT NeuralSrvCount = 14; // t0..t13 (t12/t13 = R32_UINT 压缩可见性历史/几何)
+constexpr UINT NeuralUavCount = 5;  // u0..u4 (u4 = R32_UINT 阶段1 PassA 复用乒乓缓冲)
+constexpr UINT PassDescStride = NeuralSrvCount + NeuralUavCount; // 19 descriptors per dispatch
+constexpr UINT MaxNeuralPassesPerFrame = 11; // 5 Vis + 6 Ind
 
 enum NeuralStage : UINT
 {
@@ -48,7 +48,9 @@ enum NeuralStage : UINT
     StageVisConv1 = 6,
     StageVisConv2 = 7,
     StageVisApply = 8,
-    StageCount = 9
+    StageIndPre   = 9,
+    StageVisPre   = 10,
+    StageCount    = 11
 };
 
 constexpr const wchar_t* StageEntryNames[StageCount]{
@@ -60,10 +62,12 @@ constexpr const wchar_t* StageEntryNames[StageCount]{
     L"CSVisConv0",
     L"CSVisConv1",
     L"CSVisConv2",
-    L"CSApplyVisNeural"
+    L"CSApplyVisNeural",
+    L"CSIndPassA",
+    L"CSVisPassA"
 };
 
-// 与 RayTracingNeural.hlsl 中 cbuffer NeuralWeights (Half8 wData[1024]) 严格一致
+// 与 RayTracingNeural.hlsl 中 StructuredBuffer<uint4> wBuf (t0, space1; 1024 * Half8) 严格一致
 constexpr UINT OffIndStemW = 0u,   OffIndStemB = 192u;
 constexpr UINT OffIndDw1W  = 195u, OffIndDw1B  = 222u;
 constexpr UINT OffIndPw1W  = 225u, OffIndPw1B  = 297u;
@@ -82,6 +86,7 @@ struct PackedWeightBank
 {
     std::array<std::uint16_t, 8192> fp16{}; // 16,384 bytes = 1024 * Half8
     UINT indOutChannels = 26;
+    UINT visOutTaps = 9;
     bool enableAniso = true;
     bool enableTempGate = true;
     bool hasVisWeights = false;
@@ -270,8 +275,8 @@ Json MakeShaderIdentity(std::span<const std::uint8_t> sourceBytes)
     const std::string sha = flare::Sha256(sourceBytes);
     if (sha.empty()) return {};
     return Json{
-        {"schema", 5},
-        {"profile", "cs_6_5_convnext8_fp16"},
+        {"schema", 9},
+        {"profile", "cs_6_5_reblur_kpn_v4"},
         {"stage_count", StageCount},
         {"source_sha256", sha}
     };
@@ -391,7 +396,8 @@ bool LoadWeightFile(const fs::path& path, PackedWeightBank& out)
     out = {};
     std::vector<std::uint8_t> raw;
     if (!ReadFileBytes(path, raw) || raw.size() < 256) return false;
-    if (std::memcmp(raw.data(), WeightFileMagicV2, 8) != 0) return false;
+    const bool isV4 = (std::memcmp(raw.data(), WeightFileMagicV4, 8) == 0);
+    if (!isV4) return false;
 
     const UINT jsonLen = ReadU32(raw.data() + 8);
     const UINT tensorCount = ReadU32(raw.data() + 12);
@@ -400,7 +406,7 @@ bool LoadWeightFile(const fs::path& path, PackedWeightBank& out)
 
     const Json meta = Json::parse(raw.begin() + 16, raw.begin() + 16 + jsonLen, nullptr, false);
     if (meta.is_discarded() || !meta.is_object()) return false;
-    if (meta.value("schema", 0) != 2 || meta.value("dtype", std::string{}) != "float16")
+    if (meta.value("schema", 0) != 4 || meta.value("dtype", std::string{}) != "float16")
         return false;
 
     const UINT64 payloadBytes = meta.value("payload_bytes", UINT64{0});
@@ -439,13 +445,14 @@ bool LoadWeightFile(const fs::path& path, PackedWeightBank& out)
     {
         return false;
     }
+    const UINT expectedIndOut = 28u;
     if (stW.shape != std::array<UINT, 4>{24, 16, 2, 2}
         || d1W.shape != std::array<UINT, 4>{24, 1, 3, 3}
         || p1W.shape != std::array<UINT, 4>{24, 24, 1, 1}
         || d2W.shape != std::array<UINT, 4>{24, 1, 3, 3}
         || p2W.shape != std::array<UINT, 4>{24, 24, 1, 1}
         || d3W.shape != std::array<UINT, 4>{24, 1, 3, 3}
-        || hdW.shape != std::array<UINT, 4>{26, 24, 1, 1})
+        || hdW.shape != std::array<UINT, 4>{expectedIndOut, 24, 1, 1})
     {
         return false;
     }
@@ -456,11 +463,12 @@ bool LoadWeightFile(const fs::path& path, PackedWeightBank& out)
         || !PackDepthwiseConvToCb(payloadSpan, d2W.off, d2W.bytes, d2B.off, d2B.bytes, 24, OffIndDw2W, OffIndDw2B, out)
         || !PackDenseConvToCb(payloadSpan, p2W.off, p2W.bytes, p2B.off, p2B.bytes, 24, 24, 24, 1, 1, OffIndPw2W, OffIndPw2B, out)
         || !PackDepthwiseConvToCb(payloadSpan, d3W.off, d3W.bytes, d3B.off, d3B.bytes, 24, OffIndDw3W, OffIndDw3B, out)
-        || !PackDenseConvToCb(payloadSpan, hdW.off, hdW.bytes, hdB.off, hdB.bytes, 26, 32, 24, 1, 1, OffIndHeadW, OffIndHeadB, out))
+        || !PackDenseConvToCb(payloadSpan, hdW.off, hdW.bytes, hdB.off, hdB.bytes, expectedIndOut, 32, 24, 1, 1, OffIndHeadW, OffIndHeadB, out))
     {
         return false;
     }
-    out.indOutChannels = 26u;
+    out.indOutChannels = expectedIndOut;
+    out.visOutTaps = meta.value("vis_out_taps", 9u);
     out.enableAniso = meta.value("enable_aniso", true);
     out.enableTempGate = meta.value("enable_temp_gate", true);
 
@@ -544,7 +552,7 @@ struct D3D12RayTracingNeuralSystem
             return false;
         }
 
-        // 1. 加载并 SHA-256 校验 SENN2 双阶段权重包
+        // 1. 加载并 SHA-256 校验 SENN4 双阶段权重包
         const fs::path weightPath = ResolveAssetPath("Resources/Lighting/rt-reconstruction.senn");
         if (weightPath.empty() || !LoadWeightFile(weightPath, bank))
         {
@@ -552,7 +560,7 @@ struct D3D12RayTracingNeuralSystem
             return false;
         }
 
-        // 2. 加载预编译 SENNSHD2 或实时 DXC 编译 9 个 SM 6.5 片上卷积着色器
+        // 2. 加载预编译 SENNSHD3 或实时 DXC 编译 11 个 SM 6.5 片上卷积着色器
         const fs::path shaderSrcPath = ResolveAssetPath("Resources/Shaders/RayTracingNeural.hlsl");
         const fs::path sebinPath = ResolveAssetPath("Resources/Shaders/RayTracingNeural.hlsl.sebin");
         std::array<std::vector<std::uint8_t>, StageCount> blobs;
@@ -587,7 +595,7 @@ struct D3D12RayTracingNeuralSystem
             return false;
         }
 
-        // 3. 创建根签名（b0 帧常量 + b1 8x32-bit 调度常量 + b2 16KiB 权重 CBV + t0..t10 SRV + u0..u3 UAV）
+        // 3. 创建根签名（b0 帧常量 + b1 8x32-bit 调度常量 + t0,space1 16KiB 权重 Root SRV + t0..t13 SRV + u0..u4 UAV）
         D3D12_DESCRIPTOR_RANGE srvRange{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, NeuralSrvCount, 0, 0, 0};
         D3D12_DESCRIPTOR_RANGE uavRange{D3D12_DESCRIPTOR_RANGE_TYPE_UAV, NeuralUavCount, 0, 0, 0};
         D3D12_ROOT_PARAMETER params[5]{};
@@ -595,8 +603,8 @@ struct D3D12RayTracingNeuralSystem
         params[0].Descriptor = {0, 0};
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[1].Constants = {1, 0, 8};
-        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
-        params[2].Descriptor = {2, 0};
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[2].Descriptor = {0, 1}; // StructuredBuffer<uint4> wBuf : register(t0, space1)
         params[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[3].DescriptorTable = {1, &srvRange};
         params[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -677,7 +685,7 @@ struct D3D12RayTracingNeuralSystem
         b.Transition.pResource = weightCbDevice.Get();
         b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-        b.Transition.StateAfter = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
         commands.ResourceBarrier(1, &b);
         weightsUploaded = true;
         uploadFenceValue = nextFence;
@@ -838,7 +846,11 @@ void WriteNeuralPassDescriptors(ID3D12Device& device, ID3D12DescriptorHeap& heap
     ID3D12Resource* moments, ID3D12Resource* rawA, ID3D12Resource* rawB, ID3D12Resource* hitRaw,
     ID3D12Resource* featIn, UINT64 featInBytes,
     ID3D12Resource* featOut, UINT64 featOutBytes,
-    ID3D12Resource* outTexA, ID3D12Resource* outTexB, ID3D12Resource* outVisFinal)
+    ID3D12Resource* outTexA, ID3D12Resource* outTexB, ID3D12Resource* outVisFinal,
+    ID3D12Resource* extraSrv11 = nullptr,
+    ID3D12Resource* visHistU = nullptr,
+    ID3D12Resource* visGeomU = nullptr,
+    ID3D12Resource* outVisHistU = nullptr)
 {
     auto cpuAt = [&](UINT off) {
         D3D12_CPU_DESCRIPTOR_HANDLE h = heap.GetCPUDescriptorHandleForHeapStart();
@@ -863,11 +875,11 @@ void WriteNeuralPassDescriptors(ID3D12Device& device, ID3D12DescriptorHeap& heap
         srv2d(2, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
 
     srv2d(3, histA, DXGI_FORMAT_R16G16B16A16_FLOAT);
-    srv2d(4, histB, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    srv2d(4, histB, DXGI_FORMAT_R11G11B10_FLOAT);
     srv2d(5, hitHist, DXGI_FORMAT_R16G16_FLOAT);
     srv2d(6, moments, DXGI_FORMAT_R16G16B16A16_FLOAT);
     srv2d(7, rawA, DXGI_FORMAT_R16G16B16A16_FLOAT);
-    srv2d(8, rawB, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    srv2d(8, rawB, DXGI_FORMAT_R11G11B10_FLOAT);
     srv2d(9, hitRaw, DXGI_FORMAT_R16G16_FLOAT);
 
     D3D12_SHADER_RESOURCE_VIEW_DESC rawSrv{};
@@ -877,6 +889,9 @@ void WriteNeuralPassDescriptors(ID3D12Device& device, ID3D12DescriptorHeap& heap
     rawSrv.Buffer.NumElements = static_cast<UINT>((std::max)(UINT64{1}, featInBytes / 4ull));
     rawSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
     device.CreateShaderResourceView(featIn, &rawSrv, cpuAt(10));
+    srv2d(11, extraSrv11, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    srv2d(12, visHistU, DXGI_FORMAT_R32_UINT);
+    srv2d(13, visGeomU, DXGI_FORMAT_R32_UINT);
 
     D3D12_UNORDERED_ACCESS_VIEW_DESC rawUav{};
     rawUav.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -892,8 +907,9 @@ void WriteNeuralPassDescriptors(ID3D12Device& device, ID3D12DescriptorHeap& heap
         device.CreateUnorderedAccessView(res, nullptr, &d, cpuAt(NeuralSrvCount + uOff));
     };
     uav2d(1, outTexA, DXGI_FORMAT_R16G16B16A16_FLOAT);
-    uav2d(2, outTexB, DXGI_FORMAT_R16G16B16A16_FLOAT);
-    uav2d(3, outVisFinal, DXGI_FORMAT_R16G16_FLOAT);
+    uav2d(2, outTexB, DXGI_FORMAT_R11G11B10_FLOAT);
+    uav2d(3, outVisFinal, DXGI_FORMAT_R8G8_UNORM);
+    uav2d(4, outVisHistU, DXGI_FORMAT_R32_UINT);
 }
 } // namespace
 
@@ -936,26 +952,31 @@ bool RecordD3D12RayTracingNeuralVisibility(D3D12Presentation& p,
         return h;
     };
 
-    // 阶段 1 占用每帧槽的前 4 个 Pass 位 (0..3)
+    // 阶段 1 占用每帧槽的前 5 个 Pass 位 (0..4)：Conv0..2 + VisPassA (写入空闲 visHistory[1-currVis]) + ApplyVisNeural
     const UINT p0 = slotBase + 0u * PassDescStride;
     const UINT p1 = slotBase + 1u * PassDescStride;
     const UINT p2 = slotBase + 2u * PassDescStride;
     const UINT p3 = slotBase + 3u * PassDescStride;
+    const UINT p4 = slotBase + 4u * PassDescStride;
     auto* vHist = targets.visHistory[currVis].Get();
+    auto* vScratch = targets.visHistory[1u - currVis].Get(); // 已消费的旧历史槽，本帧零显存复用为 PassA 中间缓冲
     auto* vMom = targets.visMoments[currVis].Get();
 
     WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p0, inc, depthTarget,
-        vHist, vMom, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nullptr, 4, nt.featBuf0.Get(), nt.featBufBytes, nullptr, nullptr, nullptr);
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, 4, nt.featBuf0.Get(), nt.featBufBytes, nullptr, nullptr, nullptr, nullptr, vHist, vMom);
     WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p1, inc, depthTarget,
-        vHist, vMom, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nt.featBuf0.Get(), nt.featBufBytes, nt.featBuf1.Get(), nt.featBufBytes, nullptr, nullptr, nullptr);
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nt.featBuf0.Get(), nt.featBufBytes, nt.featBuf1.Get(), nt.featBufBytes, nullptr, nullptr, nullptr, nullptr, vHist, vMom);
     WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p2, inc, depthTarget,
-        vHist, vMom, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nt.featBuf1.Get(), nt.featBufBytes, nt.featBuf0.Get(), nt.featBufBytes, nullptr, nullptr, nullptr);
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nt.featBuf1.Get(), nt.featBufBytes, nt.featBuf0.Get(), nt.featBufBytes, nullptr, nullptr, nullptr, nullptr, vHist, vMom);
     WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p3, inc, depthTarget,
-        vHist, vMom, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nt.featBuf0.Get(), nt.featBufBytes, nullptr, 4, nullptr, nullptr, targets.visibility.Get());
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nt.featBuf0.Get(), nt.featBufBytes, nullptr, 4, nullptr, nullptr, nullptr, nullptr, vHist, vMom, vScratch);
+    WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p4, inc, depthTarget,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nt.featBuf0.Get(), nt.featBufBytes, nullptr, 4, nullptr, nullptr, targets.visibility.Get(), nullptr, vScratch, vMom);
 
     ID3D12DescriptorHeap* heaps[]{nt.descriptorHeap.Get()};
     commands.SetDescriptorHeaps(1, heaps);
@@ -963,9 +984,9 @@ bool RecordD3D12RayTracingNeuralVisibility(D3D12Presentation& p,
     commands.SetComputeRootConstantBufferView(0, frame.rayTracing->constants.Gpu());
     const UINT rootConsts[8]{
         nt.evenHalfW, nt.evenHalfH, nt.quarterW, nt.quarterH,
-        sys.bank.indOutChannels, sys.bank.enableAniso ? 1u : 0u, sys.bank.enableTempGate ? 1u : 0u, 1u};
+        sys.bank.indOutChannels, sys.bank.enableAniso ? 1u : 0u, sys.bank.enableTempGate ? 1u : 0u, sys.bank.visOutTaps};
     commands.SetComputeRoot32BitConstants(1, 8, rootConsts, 0);
-    commands.SetComputeRootConstantBufferView(2, sys.weightCbDevice->GetGPUVirtualAddress());
+    commands.SetComputeRootShaderResourceView(2, sys.weightCbDevice->GetGPUVirtualAddress());
 
     const UINT qgx = (nt.quarterW + 7u) / 8u;
     const UINT qgy = (nt.quarterH + 7u) / 8u;
@@ -1002,16 +1023,30 @@ bool RecordD3D12RayTracingNeuralVisibility(D3D12Presentation& p,
     commands.Dispatch(qgx, qgy, 1);
     if (!uavBarrier(*nt.featBuf0.Get(), "RT.VisN2Sync")
         || !use(*nt.featBuf0.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.VisN2Read")
+        || !use(*vScratch, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.VisNPassAWrite"))
+    {
+        return false;
+    }
+
+    // VisPassA -> vScratch (13-tap 物理投影半径多环宽滤波 + 半影膨胀，0 额外显存)
+    const UINT vgx = (targets.visWidth + 15u) / 16u;
+    const UINT vgy = (targets.visHeight + 7u) / 8u;
+    commands.SetComputeRootDescriptorTable(3, gpuAt(p3));
+    commands.SetComputeRootDescriptorTable(4, gpuAt(p3 + NeuralSrvCount));
+    commands.SetPipelineState(sys.pipelines[StageVisPre].Get());
+    commands.Dispatch(vgx, vgy, 1);
+    if (!uavBarrier(*vScratch, "RT.VisNPassASync")
+        || !use(*vScratch, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.VisNPassARead")
         || !use(*targets.visibility.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.VisNApplyWrite"))
     {
         return false;
     }
 
-    // ApplyVisNeural -> targets.visibility
-    commands.SetComputeRootDescriptorTable(3, gpuAt(p3));
-    commands.SetComputeRootDescriptorTable(4, gpuAt(p3 + NeuralSrvCount));
+    // ApplyVisNeural -> targets.visibility (9-tap 互补方向收紧滤波 -> R8G8_UNORM)
+    commands.SetComputeRootDescriptorTable(3, gpuAt(p4));
+    commands.SetComputeRootDescriptorTable(4, gpuAt(p4 + NeuralSrvCount));
     commands.SetPipelineState(sys.pipelines[StageVisApply].Get());
-    commands.Dispatch((targets.visWidth + 7u) / 8u, (targets.visHeight + 7u) / 8u, 1);
+    commands.Dispatch(vgx, vgy, 1);
     return true;
 }
 
@@ -1053,19 +1088,23 @@ bool RecordD3D12RayTracingNeural(D3D12Presentation& p,
         return h;
     };
 
-    // 阶段 2 占用每帧槽的后 5 个 Pass 位 (4..8)
-    const UINT p0 = slotBase + 4u * PassDescStride;
-    const UINT p1 = slotBase + 5u * PassDescStride;
-    const UINT p2 = slotBase + 6u * PassDescStride;
-    const UINT p3 = slotBase + 7u * PassDescStride;
-    const UINT p4 = slotBase + 8u * PassDescStride;
+    // 阶段 2 占用每帧槽的后 6 个 Pass 位 (5..10)：Conv0..3 + IndPassA + Apply
+    const UINT p0 = slotBase + 5u * PassDescStride;
+    const UINT p1 = slotBase + 6u * PassDescStride;
+    const UINT p2 = slotBase + 7u * PassDescStride;
+    const UINT p3 = slotBase + 8u * PassDescStride;
+    const UINT pPre = slotBase + 9u * PassDescStride;
+    const UINT p4 = slotBase + 10u * PassDescStride;
 
+    const UINT scratchInd = 1u - currInd; // 已完成时域读取的旧历史缓冲，本帧剩余阶段完全空闲，零显存复用为 PassA 中间缓冲
     auto* sHist = targets.specHistory[currInd].Get();
     auto* gHist = targets.giHistory[currInd].Get();
+    auto* sPre  = targets.specHistory[scratchInd].Get();
+    auto* gPre  = targets.giHistory[scratchInd].Get();
     auto* hHist = targets.hitDistHistory[currInd].Get();
     auto* mom = targets.indirectMoments[currInd].Get();
-    auto* sRaw = targets.specRaw.Get();
-    auto* gRaw = targets.giRaw.Get();
+    auto* sRaw = (frame.rayTracing->reflectionsValid && targets.specReused) ? targets.specReused.Get() : targets.specRaw.Get();
+    auto* gRaw = (frame.rayTracing->giValid && targets.giReused) ? targets.giReused.Get() : targets.giRaw.Get();
     auto* hRaw = targets.hitDistRaw.Get();
 
     WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p0, inc, depthTarget,
@@ -1080,9 +1119,15 @@ bool RecordD3D12RayTracingNeural(D3D12Presentation& p,
     WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p3, inc, depthTarget,
         sHist, gHist, hHist, mom, sRaw, gRaw, hRaw,
         nt.featBuf0.Get(), nt.featBufBytes, nt.featBuf1.Get(), nt.featBufBytes, nullptr, nullptr, nullptr);
-    WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p4, inc, depthTarget,
+    // pPre: CSIndPassA (物理命中距离宽滤波 + Karis Spec + 去遮挡门控，读取 featBuf1 -> sPre/gPre)
+    WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), pPre, inc, depthTarget,
         sHist, gHist, hHist, mom, sRaw, gRaw, hRaw,
-        nt.featBuf1.Get(), nt.featBufBytes, nullptr, 4, targets.specPing[0].Get(), targets.giPing[0].Get(), nullptr);
+        nt.featBuf1.Get(), nt.featBufBytes, nullptr, 4, sPre, gPre, nullptr);
+    // p4: CSApplyNeuralKernel (PassB 收紧互补滤波 + GGX 各向异性 + Karis 解压 -> specPing[0], giPing[0])
+    WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p4, inc, depthTarget,
+        sHist, gPre, hHist, mom, sRaw, gRaw, hRaw,
+        nt.featBuf1.Get(), nt.featBufBytes, nullptr, 4, targets.specPing[0].Get(), targets.giPing[0].Get(), nullptr,
+        sPre);
 
     ID3D12DescriptorHeap* heaps[]{nt.descriptorHeap.Get()};
     commands.SetDescriptorHeaps(1, heaps);
@@ -1093,7 +1138,7 @@ bool RecordD3D12RayTracingNeural(D3D12Presentation& p,
         sys.bank.indOutChannels, sys.bank.enableAniso ? 1u : 0u, sys.bank.enableTempGate ? 1u : 0u,
         sys.bank.hasVisWeights ? 1u : 0u};
     commands.SetComputeRoot32BitConstants(1, 8, rootConsts, 0);
-    commands.SetComputeRootConstantBufferView(2, sys.weightCbDevice->GetGPUVirtualAddress());
+    commands.SetComputeRootShaderResourceView(2, sys.weightCbDevice->GetGPUVirtualAddress());
 
     const UINT qgx = (nt.quarterW + 7u) / 8u;
     const UINT qgy = (nt.quarterH + 7u) / 8u;
@@ -1135,24 +1180,42 @@ bool RecordD3D12RayTracingNeural(D3D12Presentation& p,
         return false;
     }
 
-    // 4. CSIndConv3: DW3x3 + Head(24->26) -> featBuf1 (26ch logits)
+    // 4. CSIndConv3: DW3x3 + Head(24->28) -> featBuf1 (32ch padded)
     commands.SetComputeRootDescriptorTable(3, gpuAt(p3));
     commands.SetComputeRootDescriptorTable(4, gpuAt(p3 + NeuralSrvCount));
     commands.SetPipelineState(sys.pipelines[StageIndConv3].Get());
     commands.Dispatch(qgx, qgy, 1);
+
+    // 5. CSIndPassA 依赖 featBuf1 核参数，必须先完成 featBuf1 同步与 SRV 转换
     if (!uavBarrier(*nt.featBuf1.Get(), "RT.IndN3Sync")
         || !use(*nt.featBuf1.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.IndN3Read")
+        || !use(*sPre, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.IndPreSpecWrite")
+        || !use(*gPre, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.IndPreGiWrite"))
+    {
+        return false;
+    }
+    const UINT hgx = (nt.halfW + 15u) / 16u;
+    const UINT hgy = (nt.halfH + 7u) / 8u;
+    commands.SetComputeRootDescriptorTable(3, gpuAt(pPre));
+    commands.SetComputeRootDescriptorTable(4, gpuAt(pPre + NeuralSrvCount));
+    commands.SetPipelineState(sys.pipelines[StageIndPre].Get());
+    commands.Dispatch(hgx, hgy, 1);
+
+    if (!uavBarrier(*sPre, "RT.IndPreSpecSync")
+        || !uavBarrier(*gPre, "RT.IndPreGiSync")
+        || !use(*sPre, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.IndPreSpecRead")
+        || !use(*gPre, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.IndPreGiRead")
         || !use(*targets.specPing[0].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.NeuralSpecOut")
         || !use(*targets.giPing[0].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.NeuralGiOut"))
     {
         return false;
     }
 
-    // 5. CSApplyNeuralKernel -> specPing[0] / giPing[0]
+    // 6. CSApplyNeuralKernel (PassB 收紧互补滤波 + GGX 各向异性 + Karis 解压) -> specPing[0] / giPing[0]
     commands.SetComputeRootDescriptorTable(3, gpuAt(p4));
     commands.SetComputeRootDescriptorTable(4, gpuAt(p4 + NeuralSrvCount));
     commands.SetPipelineState(sys.pipelines[StageIndApply].Get());
-    commands.Dispatch((nt.halfW + 7u) / 8u, (nt.halfH + 7u) / 8u, 1);
+    commands.Dispatch(hgx, hgy, 1);
 
     if (!uavBarrier(*targets.specPing[0].Get(), "RT.NeuralSpecSync")
         || !uavBarrier(*targets.giPing[0].Get(), "RT.NeuralGiSync")

@@ -58,33 +58,36 @@ struct D3D12RayTracingNeuralTargets;
 
 struct D3D12RayTracingTargets
 {
-    Microsoft::WRL::ComPtr<ID3D12Resource> visibility; // RG16_FLOAT (AO, SunShadow) at raster width x height
+    Microsoft::WRL::ComPtr<ID3D12Resource> visibility; // R8G8_UNORM (AO, SunShadow) at raster width x height
     std::shared_ptr<D3D12DescriptorRange> visibilityGraphicsSrv;
-    Microsoft::WRL::ComPtr<ID3D12Resource> visRaw;
-    Microsoft::WRL::ComPtr<ID3D12Resource> visScratch;
-    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> visHistory;
-    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> visMoments;
+    Microsoft::WRL::ComPtr<ID3D12Resource> visRaw;     // R8G8B8A8_UNORM (ao, sh, sqrtPen, valid) checkerboard or full-res
+    Microsoft::WRL::ComPtr<ID3D12Resource> visScratch; // R32_UINT SVGF-only scratch
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> visHistory; // R32_UINT (ao9, sh9, sqrtVar5, sqrtPen5, histLen4)
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> visMoments; // R32_UINT (fp16Z16, octNx8, octNy8)
 
     Microsoft::WRL::ComPtr<ID3D12Resource> sourceHdr;
     Microsoft::WRL::ComPtr<ID3D12Resource> specRaw;
+    Microsoft::WRL::ComPtr<ID3D12Resource> specReused; // 满配方案 B：4 邻域自归一化 Pairwise-MIS GGX 镜面空间复用输出 (RGBA16F)
     Microsoft::WRL::ComPtr<ID3D12Resource> giRaw;
+    Microsoft::WRL::ComPtr<ID3D12Resource> giReused; // 升级 ②：单帧 Pairwise-MIS 空间 ReSTIR GI 复用输出 (R11G11B10F)
     Microsoft::WRL::ComPtr<ID3D12Resource> hitDistRaw;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> indirectMoments;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> specHistory;
-    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> giHistory;
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> giHistory; // R11G11B10_FLOAT
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> hitDistHistory;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> specPing;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> giPing;
     Microsoft::WRL::ComPtr<ID3D12Resource> radianceCache; // 65536 * 16B = 1 MiB L2-resident world-space hash cache
     std::shared_ptr<D3D12RayTracingNeuralTargets> neural;
 
-    UINT width = 0, height = 0, visWidth = 0, visHeight = 0, halfWidth = 0, halfHeight = 0;
+    UINT width = 0, height = 0, visWidth = 0, visHeight = 0, visRawWidth = 0, halfWidth = 0, halfHeight = 0;
     UINT visScale = 1;
     UINT visHistoryIndex = 0, indirectHistoryIndex = 0;
     UINT64 visFrames = 0, indirectFrames = 0;
     UINT64 visLastSubmission = 0, indirectLastSubmission = 0;
     UINT64 visSceneToken = 0, indirectSceneToken = 0;
     UINT64 allocatedBytes = 0;
+    UINT64 visScratchBytes = 0, indSvgfPingBytes = 0;
     bool radianceCacheNeedsClear = true;
 };
 
@@ -131,7 +134,10 @@ struct D3D12RayTracingDatasetCapture
     bool captureIndirect = false;
     bool captureVisibility = false;
     bool captureRawOnly = false; // 仅读回 rawGi/rawSpec 或 visRaw，加速 256~512 SPP 真值累积
+    bool disableRestirGi = false; // 为 true 时跳过空间 ReSTIR GI（用于 192-SPP 纯暴力蒙特卡洛真值与偏差校验）
+    bool forceFullResVisibility = false; // 为 true 时可见性阶段以全分辨率运行，用于采集全分辨率真值与 SVGF 基线
     UINT halfWidth = 0, halfHeight = 0;
+    float projY = 2.1445f;
     std::vector<float> rawGi;       // [halfW * halfH * 3]
     std::vector<float> rawSpec;     // [halfW * halfH * 3]
     std::vector<float> svgfGi;      // [halfW * halfH * 3]
@@ -140,12 +146,17 @@ struct D3D12RayTracingDatasetCapture
 
     // 阶段 1 可见性（太阳软阴影 + RTAO）离线采集输出
     UINT visWidth = 0, visHeight = 0, visQuarterW = 0, visQuarterH = 0;
+    UINT visFullWidth = 0, visFullHeight = 0;
+    std::uint32_t visPhase = 0;
+    float visProjY = 2.1445f;
+    float visAoRadius = 2.5f;
     std::vector<float> visRawAo;     // [visW * visH]
     std::vector<float> visRawSh;     // [visW * visH]
     std::vector<float> visHist4;     // [4 * visW * visH] (NCHW: ao, sh, z, histLen)
     std::vector<float> visMom4;      // [4 * visW * visH] (NCHW: var, penumbra, octNx, octNy)
-    std::vector<float> visSvgfAo;    // [visW * visH]
-    std::vector<float> visSvgfSh;    // [visW * visH]
+    std::vector<float> visSvgfAo;    // [visFullW * visFullH] (全分辨率 SVGF 输出)
+    std::vector<float> visSvgfSh;    // [visFullW * visFullH] (全分辨率 SVGF 输出)
+    std::vector<float> visFullZn3;   // [3 * visFullW * visFullH] (NCHW: zFull, octNx, octNy，供神经引导超分训练)
     std::vector<float> visX8Quarter; // [8 * evenQW * evenQH] (NCHW，与 CSVisConv0 GatherVisQuarter8 等价)
 };
 

@@ -1,6 +1,6 @@
 # DXR 1.1 混合硬件光线追踪与纯 HLSL 双阶段神经重建
 
-这篇文档拆解 Flare Engine 的混合硬件光线追踪与神经降噪管线。开启场景渲染设置中的 `render.rayTracing` 后，在支持 DXR 1.1（`RayTracingTier1_1` Inline `RayQuery`）的显卡上，引擎以光栅化 [DepthNormals](shadows.md#深度、法线与屏幕空间遮蔽) 作为一级表面输入，用硬件光追接管或增强太阳软阴影、RTAO、镜面/粗糙反射与多弹射 RTGI；在支持 SM 6.5 原生 16 位着色器运算的显卡上，默认启用**零外部 DLL 的纯 HLSL 双阶段片上神经核重建（`SENN2`）**；硬件不支持或权重缺失时，零开销自动回退至传统 3 趟 SVGF 或光栅/屏幕空间路径。
+这篇文档拆解 Flare Engine 的混合硬件光线追踪与神经降噪管线。开启场景渲染设置中的 `render.rayTracing` 后，在支持 DXR 1.1（`RayTracingTier1_1` Inline `RayQuery`）的显卡上，引擎以光栅化 [DepthNormals](shadows.md#深度、法线与屏幕空间遮蔽) 作为一级表面输入，用硬件光追接管或增强太阳软阴影、RTAO、镜面/粗糙反射与多弹射 RTGI；在支持 SM 6.5 原生 16 位着色器运算的显卡上，默认启用**零外部 DLL 的纯 HLSL 双阶段片上神经引导物理半径 ReBLUR 重建（`SENN4`）**；硬件不支持或权重缺失时，零开销自动回退至传统 3 趟 SVGF 或光栅/屏幕空间路径。
 
 ## 混合光追一帧执行流程图
 
@@ -17,8 +17,9 @@
           │
           ▼
 3. RecordD3D12RayTracingPreOpaque()（不透明主着色之前）
-   CSTraceVisibility ──▶ CSTemporalVisibility ──▶ [Neural: CSVisConv0..2 + CSApplyVisNeural]
-                                                  └─ 或回退 3 趟 CSATrousVisibility (SVGF)
+   CSTraceVisibility（R32_UINT 压缩可见性）──▶ CSTemporalVisibility（含 penHistMax 物理半影传播）
+        ──▶ [Neural: CSVisConv0..2 + CSVisPassA (13-tap) + CSApplyVisNeural (9-tap 物理半影双趟级联)]
+            └─ 或回退 3 趟 CSATrousVisibility (SVGF)
    └─ 输出全分辨率 RG16_FLOAT（x=RTAO, y=太阳软阴影）挂载到 t13
    └─ 仅开其一时，SyncD3D12RayTracingScreenFallback() 保留另一通道的屏幕空间 GTAO/接触阴影
           │
@@ -28,8 +29,9 @@
           ▼
 5. RecordD3D12RayTracingPostOpaque()（不透明绘制后、Transparent 之前）
    CSTraceIndirect（GGX VNDF + RTGI + RIS 局部光阴影 + 65536 槽世界空间辐射缓存）
-        ──▶ CSTemporalIndirect（双缓冲 indirectMoments[2] 法线去遮挡拒绝 + 真实 1..24 histLen）
-        ──▶ [Neural: CSIndConv0..3 + CSApplyNeuralKernel（片上 3×3 预积分 + 13-tap GI / 9-tap GGX 各向异性 Spec）]
+        ──▶ CSReuseIndirectGI（Pairwise-MIS 空间 ReSTIR GI + 4 邻域自归一化 GGX 镜面空间复用 RT.SpecReused）
+        ──▶ CSTemporalIndirect（虚拟反射点双路径重投影 + 可逆 Karis 高光夹紧 + 真实 1..24 histLen）
+        ──▶ [Neural: CSIndConv0..3 + CSIndPassA (13-tap) + CSApplyNeuralKernel (13-tap 物理半径双趟级联 + GGX 各向异性核 + 去遮挡宽半径助推)]
             └─ 或回退 3 趟 CSATrousIndirect (SVGF) / Raw 直出
         ──▶ 全屏双边升采样合成叠加回线性 HDR
 ```
@@ -66,15 +68,18 @@ struct RayTracingSettings
 | `render.rtGi` / `rtGiStrength` | `true` / `1.0` | 命中点估算直接光（太阳 + RIS 局部光阴影 + 8 点光 + 天空）并结合世界空间哈希缓存实现多弹射漫反射 |
 | `render.rtMaxDistance` | `120 m` | 单条光线最大追踪距离 |
 
-## D3D12RayTracingSystem 与纯 HLSL 神经重建 (`SENN2`)
+## D3D12RayTracingSystem 与纯 HLSL 神经重建 (`SENN4`)
 
 `D3D12RayTracingSystem` 定义在 `D3D12RayTracing.h/.cpp`，神经网络子系统独立封装在 `D3D12RayTracingNeural.h/.cpp` 与 `Resources/Shaders/RayTracingNeural.hlsl`：
 
-- **零外部 DLL、全显卡通用**：推理全程基于标准 SM 6.5 HLSL（`-enable-16bit-types`）片上 `groupshared` 卷积实现，不依赖 `DirectML.dll` 或厂商私有扩展（NVIDIA / AMD / Intel 均原生运行）；初始化时显式查询 `D3D12_FEATURE_D3D12_OPTIONS4::Native16BitShaderOpsSupported` 与 `D3D_SHADER_MODEL_6_5`，不满足条件则自动回退 `SVGF`。
-- **单 `16 KiB` 常量缓存常驻权重**：两阶段网络（阶段 1 `FlareVisKpnNet` `1,392` 参数 + 阶段 2 `FlareRtKpnNet` `4,130` 参数）统一打包为 **`20.5 KiB`** 的 SHA-256 校验权重包 `Resources/Lighting/rt-reconstruction.senn`（格式 `SENN2`），加载后直接打包上传至单个 `16 KiB` 硬件 `cbuffer b2`，全线程组编译期立即数广播读取。
-- **阶段 1 可见性神经重建（替代 3 趟 `CSATrousVisibility`）**：`CSVisConv0..2` 在 `1/8` 分辨率预测 16 通道空间核参数，由 `CSApplyVisNeural` 在 `14×14` `groupshared` 缓存上执行 9-tap 重建，内置物理接触阴影硬锁（`penumbra < 0.018`）与方差引导软阴影边缘保护（`wVSh`），1080p 可见性降噪提速 `~2.6×`（`< 1.0 ms`）。
-- **阶段 2 间接光片上两级神经核（替代 3 趟 `CSATrousIndirect`）**：`CSIndConv0..3` 在 `1/8` 分辨率输出 26 通道核参数；`CSApplyNeuralKernel` 在 `18×18` 共享内存瓦片内先执行致密 `3×3` 双边预积分，再施加 `13-tap ±4` 多环 GI 核（等效 `11×11` 无孔洞感受野）与 **GGX 掠射角各向异性椭圆反射核**（带平面曲率安全锁，防止球面撕裂），并配备死区零开销 Raw 去遮挡门控（静止像素精确跳过全局 Raw 纹理读取）。
-- **离线训练源码公开可复现**：PyTorch 模型定义、双帧动态训练脚本与 `SENN2` 导出器位于仓库 [`Tools/NeuralRt/`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/main/Tools/NeuralRt/README.md)。
+- **零外部 DLL、全显卡通用**：推理全程基于标准 SM 6.5 HLSL（`-enable-16bit-types`）片上 `groupshared` 卷积实现，预编译着色器包 `SENNSHD3` 含 `11` 个计算着色器，不依赖 `DirectML.dll` 或厂商私有扩展（NVIDIA / AMD / Intel 均原生运行）；初始化时显式查询 `D3D12_FEATURE_D3D12_OPTIONS4::Native16BitShaderOpsSupported` 与 `D3D_SHADER_MODEL_6_5`，不满足条件则自动回退 `SVGF`。
+- **128-bit Root SRV 常驻 `16 KiB` 权重表（零 `NaN` 确定性读取）**：两阶段网络（阶段 1 `FlareVisKpnNet` `1,392` 参数 + 阶段 2 `FlareRtKpnNet` `4,180` 参数）统一打包为 **`21,536 B`（`21.03 KiB`）** 的 SHA-256 校验权重包 `Resources/Lighting/rt-reconstruction.senn`（格式 `SENN4`），加载后以零描述符表开销的 128-bit `StructuredBuffer<uint4> wBuf : register(t0, space1)` Root SRV 常驻 `16 KiB` 显存读取（彻底规避旧式 16-bit 常量缓存驱动隐患，1080p 连续两轮运行像素差 `MAE <= 0.032 LSB`）。
+- **阶段 1 可见性物理半影双趟级联（替代 3 趟 `CSATrousVisibility`）**：`CSVisConv0..2` 在 `1/8` 分辨率预测 16 通道空间核参数，由 `CSVisPassA`（`13-tap`，零额外显存复用旧历史槽 `visHistory[1 - currVis]`）与 `CSApplyVisNeural`（`9-tap`）按视距和太阳角半径驱动的屏幕投影半影半径执行双趟互补级联，并含 `histLen < 5` 去遮挡宽半径助推与接触阴影硬锁；540p 至 4K 物理尺度一致，1080p 可见性降噪较 SVGF 快 **`1.87×`**。
+- **阶段 2 空间复用 + 虚拟反射点重投影 + `13+13` 物理半径级联（替代 3 趟 `CSATrousIndirect`）**：
+  - `CSReuseIndirectGI` 在同一 Pass 中融合无偏 Pairwise-MIS 空间 ReSTIR GI 与 4 邻域自归一化 GGX 镜面空间复用（仅新增 1 张半分辨率 `RT.SpecReused`，零额外 Reservoir 缓冲，3D 命中点视差重连 + `TraceAnyHitShadow` 可见性校验）；
+  - `CSTemporalIndirect` 为平滑高光面启用曲率/粗糙度门控的虚拟反射点双路径重投影，并用可逆带符号 Karis 压缩包裹高光 AABB 夹紧；
+  - `CSIndConv0..3` 在 `1/8` 分辨率输出 28 通道无量纲核参数，`CSIndPassA` 与 `CSApplyNeuralKernel` 基于物理命中距离比 `p = hitT / (hitT + z)` 与垂直焦距像素执行零额外显存 `13+13` 双趟物理半径级联（复用 `specHistory`/`giHistory` 旧槽），结合掠射平面斜率容忍、GGX 各向异性椭圆反射核与 `histLen < 5` 去遮挡首帧宽半径助推，1080p 总光追较同管线 3 趟 SVGF 快 **`20%–26%`** 且降噪显存净省 **`-11.50 MiB`**。
+- **离线训练源码公开可复现**：PyTorch 模型定义、跨场景多尺度训练脚本与 `SENN4` 导出器位于仓库 [`Tools/NeuralRt/`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/main/Tools/NeuralRt/README.md)。
 
 ## RayTracingStatistics
 

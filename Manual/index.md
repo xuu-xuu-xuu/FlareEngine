@@ -42,7 +42,7 @@ Flare Engine 严格遵循自底向上的**五层单向依赖架构**（高层可
 
 - [灯光组件](runtime/light.md) · [前向管线与帧图](render/pipeline.md) · [光照着色、材质接口与多 Pass / ASE Shader](render/materials.md)（含 16× 各向异性过滤、植被透射、水体透明 SSR 与自定义贴图槽）
 - [阴影、分簇灯光与环境遮蔽](render/shadows.md)（最多 4 级可调 λ PSSM、三次 B 样条 PCF、16-Tap Vogel PCSS 与 12-Tap 局部光阴影）
-- [环境光照、大气与反射](render/environment.md)（IBL/SH、程序化天空与体积云、`.sky.hlsl`、SSGI/SSR 与高度湍流体积雾） · [DXR 1.1 混合硬件光线追踪与纯 HLSL 神经重建](render/ray-tracing.md)（`SENN2` 双阶段片上神经核） · [后处理、抗锯齿与调色](render/post.md)（20-Tap 景深散景、镜头色差、暗角、35mm 胶片颗粒与 4× SSAA）
+- [环境光照、大气与反射](render/environment.md)（IBL/SH、程序化天空与体积云、`.sky.hlsl`、SSGI/SSR 与高度湍流体积雾） · [DXR 1.1 混合硬件光线追踪与纯 HLSL 神经重建](render/ray-tracing.md)（`SENN4` 双阶段物理半径 ReBLUR 与空间复用） · [后处理、抗锯齿与调色](render/post.md)（20-Tap 景深散景、镜头色差、暗角、35mm 胶片颗粒与 4× SSAA）
 - [可见性、Hi-Z 与间接绘制](render/visibility.md) · [Mesh Shader 双轨管线与渲染优化](render/mesh-shader.md) · [确定性粒子模拟与 GPU 绘制](render/particles.md)
 - [LOD、HLOD 与代理几何](render/detail.md) · [D3D12 设备、命令与 GPU 资源寿命](render/device.md) · [交换链、绘制与读回](render/presentation.md)
 
@@ -79,7 +79,7 @@ Flare Engine 严格遵循自底向上的**五层单向依赖架构**（高层可
 ---
 
 ::: info 文档源码基线与本地预览
-本版开发者文档与使用者文档对照仓库 **`v0.2.0`** 主线源码基线（含 commit [**`a71c1cb`**](https://github.com/xuu-xuu-xuu/FlareEngine/tree/a71c1cb) 的纯 SM 6.5 HLSL 双阶段神经光追重建 `SENN2` 与 `Tools/NeuralRt/` 开源训练管线、[**`bcebbf3`**](https://github.com/xuu-xuu-xuu/FlareEngine/tree/bcebbf3) 的电影级后处理 / 4 级 PSSM / 程序化天空体积云 / 水体植被着色器、[**`0b4f2a3`**](https://github.com/xuu-xuu-xuu/FlareEngine/tree/0b4f2a3) 的原生 Windows 安装器 `FlareInstaller`，以及 [**`2318549`**](https://github.com/xuu-xuu-xuu/FlareEngine/tree/2318549) 的多 Pass 表面着色器与 138 节点 ASE 连线系统）核对实现与界面交互。
+本版开发者文档与使用者文档对照仓库 **`v0.2.0`** 主线源码基线（含纯 SM 6.5 HLSL 双阶段神经光追重建 `SENN4` 物理半径 ReBLUR / Pairwise-MIS ReSTIR GI / GGX 镜面空间复用与 `Tools/NeuralRt/` 开源训练管线、[**`bcebbf3`**](https://github.com/xuu-xuu-xuu/FlareEngine/tree/bcebbf3) 的电影级后处理 / 4 级 PSSM / 程序化天空体积云 / 水体植被着色器、[**`0b4f2a3`**](https://github.com/xuu-xuu-xuu/FlareEngine/tree/0b4f2a3) 的原生 Windows 安装器 `FlareInstaller`，以及 [**`2318549`**](https://github.com/xuu-xuu-xuu/FlareEngine/tree/2318549) 的多 Pass 表面着色器与 138 节点 ASE 连线系统）核对实现与界面交互。
 
 在仓库根目录执行以下命令即可在本地实时预览双手册：
 
