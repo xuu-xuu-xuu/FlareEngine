@@ -56,7 +56,7 @@ constexpr std::size_t MaxShaderFileBytes = 16 * 1024 * 1024;
 D3D12RayTracingDatasetCapture* gDatasetCapture = nullptr;
 #endif
 
-constexpr UINT ComputeStageCount = 14;
+constexpr UINT ComputeStageCount = 15;
 constexpr const wchar_t* ComputeEntryNames[ComputeStageCount]{
     L"CSTraceVisibility",
     L"CSTemporalVisibility",
@@ -71,7 +71,8 @@ constexpr const wchar_t* ComputeEntryNames[ComputeStageCount]{
     L"CSTraceTransparentReflections",
     L"CSRestirDiTemporal",
     L"CSRestirDiSpatial",
-    L"CSRestirDiDenoise"};
+    L"CSRestirDiDenoise",
+    L"CSRestirDiSpatialFilter"};
 
 enum ComputeStage : UINT
 {
@@ -88,7 +89,8 @@ enum ComputeStage : UINT
     StageTraceTransparentRefl = 10,
     StageRestirDiTemporal = 11,
     StageRestirDiSpatial = 12,
-    StageRestirDiDenoise = 13
+    StageRestirDiDenoise = 13,
+    StageRestirDiSpatialFilter = 14
 };
 
 UINT64 AlignUp(UINT64 value, UINT64 alignment) noexcept
@@ -918,16 +920,63 @@ bool EnsureRayTracingTargets(D3D12Presentation& p, ID3D12Device& device,
     };
 
     constexpr auto uavFlag = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    // 升级 ① 显存池极致瘦身（全分辨率双帧棋盘格可见性 + R32_UINT 位压缩历史/几何 + R8G8_UNORM 输出 + R11G11B10F 漫反射 GI）：
-    //   - visScratch / specPing[1] / giPing[1] 仅在 SVGF 模式按需懒分配，神经模式零占用；
-    //   - 1080p 原生神经模式总显存由 194 MiB 降至约 102 MiB，同时保留 100% 全分辨率锐利投影边缘。
+    auto makeDesc2d = [](UINT w, UINT h, DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags) {
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = w;
+        d.Height = h;
+        d.DepthOrArraySize = d.MipLevels = 1;
+        d.Format = fmt;
+        d.SampleDesc = {1, 0};
+        d.Flags = flags;
+        return d;
+    };
+
+    const UINT visAllocW = (std::max)(visRawW, visW);
+    const D3D12_RESOURCE_DESC visRawDesc = makeDesc2d(visAllocW, visH, DXGI_FORMAT_R8G8B8A8_UNORM, uavFlag);
+    const D3D12_RESOURCE_DESC sourceHdrDesc = makeDesc2d(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
+    const D3D12_RESOURCE_DESC diTempDesc = makeDesc2d((std::max)(1u, visW), (std::max)(1u, visH), DXGI_FORMAT_R32G32_UINT, uavFlag);
+
+    if (p.memory->IsPlacedMode())
+    {
+        const auto aVis = device.GetResourceAllocationInfo(0, 1, &visRawDesc);
+        const auto aHdr = device.GetResourceAllocationInfo(0, 1, &sourceHdrDesc);
+        const auto aDi  = device.GetResourceAllocationInfo(0, 1, &diTempDesc);
+        const UINT64 slotAlign = (std::max)({UINT64{D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT},
+            aVis.Alignment, aHdr.Alignment, aDi.Alignment});
+        const UINT64 slotBytes = AlignUp((std::max)({aVis.SizeInBytes, aHdr.SizeInBytes, aDi.SizeInBytes}), slotAlign);
+        if (!CheckGraphicsResult(p.memory->CreateTransientSlot(slotBytes, slotAlign,
+                D3D12MemoryCategory::Texture, next->transientTexSlot, "RT.TransientTexSlot"),
+                text, "D3D12.PostTargetsFailed")
+            || !CheckGraphicsResult(p.memory->CreateAliasedResource(next->transientTexSlot, 0,
+                visRawDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, next->visRaw, "RT.VisRaw"),
+                text, "D3D12.PostTargetsFailed")
+            || !CheckGraphicsResult(p.memory->CreateAliasedResource(next->transientTexSlot, 0,
+                sourceHdrDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, next->sourceHdr, "RT.SourceHDR"),
+                text, "D3D12.PostTargetsFailed"))
+        {
+            return false;
+        }
+        next->transientTexSlotBytes = slotBytes;
+        next->allocatedBytes += slotBytes;
+    }
+    else
+    {
+        if (!makeTex(visAllocW, visH, DXGI_FORMAT_R8G8B8A8_UNORM, uavFlag, next->visRaw, "RT.VisRaw")
+            || !makeTex(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, next->sourceHdr, "RT.SourceHDR"))
+        {
+            return false;
+        }
+    }
+
+    // 显存池极致瘦身（跨阶段瞬态物理别名槽 + R32_UINT 位压缩历史/几何 + R8G8_UNORM 输出 + R11G11B10F 漫反射/高光历史）：
+    //   - visRaw (PreOpaque 1A)、diReservoirTemp (PreOpaque 1B) 与 sourceHdr (PostOpaque) 零重叠共享同一物理槽；
+    //   - visScratch / specPing[1] / giPing[1] 仅在 SVGF 模式按需懒分配，神经模式零占用。
     if (!makeTex(width, height, DXGI_FORMAT_R8G8_UNORM, uavFlag, next->visibility, "RT.Visibility")
-        || !makeTex(visRawW, visH, DXGI_FORMAT_R8G8B8A8_UNORM, uavFlag, next->visRaw, "RT.VisRaw")
         || !makeTex(visW, visH, DXGI_FORMAT_R32_UINT, uavFlag, next->visHistory[0], "RT.VisHistoryA")
         || !makeTex(visW, visH, DXGI_FORMAT_R32_UINT, uavFlag, next->visHistory[1], "RT.VisHistoryB")
         || !makeTex(visW, visH, DXGI_FORMAT_R32_UINT, uavFlag, next->visMoments[0], "RT.VisMomentsA")
         || !makeTex(visW, visH, DXGI_FORMAT_R32_UINT, uavFlag, next->visMoments[1], "RT.VisMomentsB")
-        || !makeTex(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, next->sourceHdr, "RT.SourceHDR")
         || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->specRaw, "RT.SpecRaw")
         || !makeTex(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, next->specReused, "RT.SpecReused")
         || !makeTex(halfW, halfH, DXGI_FORMAT_R11G11B10_FLOAT, uavFlag, next->giRaw, "RT.GiRaw")
@@ -1093,14 +1142,33 @@ bool SyncRayTracingExtraTargets(D3D12Presentation& p, ID3D12Device& device, D3D1
             const UINT diW = (std::max)(1u, targets.visWidth);
             const UINT diH = (std::max)(1u, targets.visHeight);
             UINT64 bytes = 0;
-            if (!makeTex(diW, diH, DXGI_FORMAT_R11G11B10_FLOAT, uavFlag, nullptr, targets.directDiffuse, bytes, "RT.DirectDiffuse")
+            bool tempOk = false;
+            if (targets.transientTexSlot)
+            {
+                D3D12_RESOURCE_DESC diTempDesc{};
+                diTempDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                diTempDesc.Width = diW;
+                diTempDesc.Height = diH;
+                diTempDesc.DepthOrArraySize = diTempDesc.MipLevels = 1;
+                diTempDesc.Format = DXGI_FORMAT_R32G32_UINT;
+                diTempDesc.SampleDesc = {1, 0};
+                diTempDesc.Flags = uavFlag;
+                tempOk = CheckGraphicsResult(p.memory->CreateAliasedResource(targets.transientTexSlot, 0,
+                    diTempDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, targets.diReservoirTemp, "RT.DiReservoirTemp"),
+                    text, "D3D12.PostTargetsFailed");
+            }
+            else
+            {
+                tempOk = makeTex(diW, diH, DXGI_FORMAT_R32G32_UINT, uavFlag, nullptr, targets.diReservoirTemp, bytes, "RT.DiReservoirTemp");
+            }
+            if (!tempOk
+                || !makeTex(diW, diH, DXGI_FORMAT_R11G11B10_FLOAT, uavFlag, nullptr, targets.directDiffuse, bytes, "RT.DirectDiffuse")
                 || !makeTex(diW, diH, DXGI_FORMAT_R11G11B10_FLOAT, uavFlag, nullptr, targets.directSpecular, bytes, "RT.DirectSpecular")
                 || !makeTex(diW, diH, DXGI_FORMAT_R32G32_UINT, uavFlag, nullptr, targets.diReservoir, bytes, "RT.DiReservoir")
-                || !makeTex(diW, diH, DXGI_FORMAT_R32G32_UINT, uavFlag, nullptr, targets.diReservoirTemp, bytes, "RT.DiReservoirTemp")
-                || !makeTex(diW, diH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, nullptr, targets.diDiffHistory[0], bytes, "RT.DiDiffHistA")
-                || !makeTex(diW, diH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, nullptr, targets.diDiffHistory[1], bytes, "RT.DiDiffHistB")
-                || !makeTex(diW, diH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, nullptr, targets.diSpecHistory[0], bytes, "RT.DiSpecHistA")
-                || !makeTex(diW, diH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, nullptr, targets.diSpecHistory[1], bytes, "RT.DiSpecHistB")
+                || !makeTex(diW, diH, DXGI_FORMAT_R11G11B10_FLOAT, uavFlag, nullptr, targets.diDiffHistory[0], bytes, "RT.DiDiffHistA")
+                || !makeTex(diW, diH, DXGI_FORMAT_R11G11B10_FLOAT, uavFlag, nullptr, targets.diDiffHistory[1], bytes, "RT.DiDiffHistB")
+                || !makeTex(diW, diH, DXGI_FORMAT_R11G11B10_FLOAT, uavFlag, nullptr, targets.diSpecHistory[0], bytes, "RT.DiSpecHistA")
+                || !makeTex(diW, diH, DXGI_FORMAT_R11G11B10_FLOAT, uavFlag, nullptr, targets.diSpecHistory[1], bytes, "RT.DiSpecHistB")
                 || !CheckGraphicsResult(p.srvPool->Allocate(2, targets.directGraphicsSrvs), text, "D3D12.DescriptorCapacityExceeded"))
             {
                 return false;
@@ -3553,10 +3621,14 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
         commands.SetComputeRootDescriptorTable(7, gpuSlot(GeomTableBase));
     };
 
+    const UINT prevGeomSlot = targets.visHistoryIndex;
+    const UINT currGeomSlot = 1u - prevGeomSlot;
+    bool visWroteGeom = false;
+
     if (rtFrame.visibilityValid)
     {
-        const UINT prevVis = targets.visHistoryIndex;
-        const UINT currVis = 1u - prevVis;
+        const UINT prevVis = prevGeomSlot;
+        const UINT currVis = currGeomSlot;
         const UINT visW = targets.visWidth;
         const UINT visH = targets.visHeight;
 
@@ -3741,13 +3813,14 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
                 return false;
             }
             targets.visHistoryIndex = currVis;
+            visWroteGeom = true;
             ++targets.visFrames;
             targets.visLastSubmission = p.submittedFrames + 1;
             targets.visSceneToken = content.forward->rayTracing.sceneToken;
         }
     }
 
-    // 7. 阶段 4：ReSTIR DI 多局部光硬件直接光面阴影（双缓冲蓄水池 + 稳态双帧棋盘格追踪与全分重建）。
+    // 7. 阶段 4：ReSTIR DI 多局部光硬件直接光面阴影（双缓冲蓄水池 + 32-bit 历史 + 共享 visMoments 几何 + 双帧棋盘格全分重建）。
     if (rtFrame.restirDiValid && targets.directDiffuse && targets.directSpecular && depthTarget.material)
     {
         const UINT prevDi = targets.diHistoryIndex;
@@ -3755,6 +3828,7 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
         const UINT diW = (std::max)(1u, targets.visWidth);
         const UINT diH = (std::max)(1u, targets.visHeight);
         const bool rawDiMode = (content.forward->rayTracing.denoiser == rhi::RayTracingDenoiser::Raw);
+        const bool diWriteGeom = !visWroteGeom && !rawDiMode;
         const bool useCheckerboard = !rawDiMode
             && targets.diFrames > 0
             && targets.diLastSubmission == p.submittedFrames
@@ -3769,11 +3843,11 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
             ClearPassExtraSlots(*device.Get(), cpuSlot(base), inc, true);
         }
 
-        // Pass 12: CSRestirDiTemporal (RIS + initial visibility + temporal reservoir reuse)
+        // Pass 12: CSRestirDiTemporal (RIS + initial visibility + temporal reservoir reuse reading visMoments[prevGeomSlot])
         {
             const UINT b = passBase(12);
             if (!rawDiMode)
-                setSrv2d(b + 6, targets.diDiffHistory[prevDi].Get()); // t8 rtInputA (.w = prevViewDist)
+                setSrv2d(b + 13, targets.visMoments[prevGeomSlot].Get(), DXGI_FORMAT_R32_UINT); // t15 rtInputU0
             setSrv2d(b + 17, targets.diReservoir.Get(), DXGI_FORMAT_R32G32_UINT);
             setUav2d(b + PassSrvCount + 7, targets.diReservoirTemp.Get(), DXGI_FORMAT_R32G32_UINT);
         }
@@ -3787,19 +3861,27 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
         }
         if (!rawDiMode)
         {
-            // Pass 14: CSRestirDiDenoise (subIdx=0: checkerboard cardinal reconstruction + temporal variance-clipped accumulation)
+            // Pass 14: CSRestirDiDenoise (mode 0: 12x12 groupshared checkerboard reconstruction + R11G11B10F temporal accumulation)
             const UINT b14 = passBase(14);
             setSrv2d(b14 + 6, targets.directDiffuse.Get(), DXGI_FORMAT_R11G11B10_FLOAT);
             setSrv2d(b14 + 7, targets.directSpecular.Get(), DXGI_FORMAT_R11G11B10_FLOAT);
-            setSrv2d(b14 + 8, targets.diDiffHistory[prevDi].Get());
-            setSrv2d(b14 + 9, targets.diSpecHistory[prevDi].Get());
-            setUav2d(b14 + PassSrvCount + 0, targets.diDiffHistory[currDi].Get());
-            setUav2d(b14 + PassSrvCount + 1, targets.diSpecHistory[currDi].Get());
+            setSrv2d(b14 + 8, targets.diDiffHistory[prevDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+            setSrv2d(b14 + 9, targets.diSpecHistory[prevDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+            setSrv2d(b14 + 13, targets.visMoments[prevGeomSlot].Get(), DXGI_FORMAT_R32_UINT);
+            if (!diWriteGeom)
+                setSrv2d(b14 + 14, targets.visMoments[currGeomSlot].Get(), DXGI_FORMAT_R32_UINT);
+            setUav2d(b14 + PassSrvCount + 0, targets.diDiffHistory[currDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+            setUav2d(b14 + PassSrvCount + 1, targets.diSpecHistory[currDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+            setUav2d(b14 + PassSrvCount + 2, targets.visRaw.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+            if (diWriteGeom)
+                setUav2d(b14 + PassSrvCount + 5, targets.visMoments[currGeomSlot].Get(), DXGI_FORMAT_R32_UINT);
 
-            // Pass 15: CSRestirDiDenoise (subIdx=1: 9-tap isotropic spatial filter decoding code11 from diSpecHistory[currDi].w)
+            // Pass 15: CSRestirDiDenoise (mode 1: 12x12 groupshared 9-tap isotropic spatial filter)
             const UINT b15 = passBase(15);
-            setSrv2d(b15 + 6, targets.diDiffHistory[currDi].Get());
-            setSrv2d(b15 + 7, targets.diSpecHistory[currDi].Get());
+            setSrv2d(b15 + 6, targets.diDiffHistory[currDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+            setSrv2d(b15 + 7, targets.diSpecHistory[currDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+            setSrv2d(b15 + 8, targets.visRaw.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+            setSrv2d(b15 + 13, targets.visMoments[currGeomSlot].Get(), DXGI_FORMAT_R32_UINT);
             setUav2d(b15 + PassSrvCount + 0, targets.directDiffuse.Get(), DXGI_FORMAT_R11G11B10_FLOAT);
             setUav2d(b15 + PassSrvCount + 1, targets.directSpecular.Get(), DXGI_FORMAT_R11G11B10_FLOAT);
         }
@@ -3810,7 +3892,7 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
             if (!use(*depthTarget.depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiDepth")
                 || !use(*depthTarget.normal.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiNormal")
                 || !use(*depthTarget.material.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiMaterial")
-                || (!rawDiMode && !use(*targets.diDiffHistory[prevDi].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiDiffHistPrevForTemporal"))
+                || (!rawDiMode && !use(*targets.visMoments[prevGeomSlot].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiPrevGeomRead"))
                 || !use(*targets.diReservoir.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiResPrevRead")
                 || !use(*targets.diReservoirTemp.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.DiResTempWrite"))
             {
@@ -3826,7 +3908,8 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
             commands.SetComputeRootDescriptorTable(4, gpuSlot(base));
             commands.SetComputeRootDescriptorTable(5, gpuSlot(base + PassSrvCount));
             commands.SetPipelineState(sys.computePipelines[stage].Get());
-            commands.Dispatch((dispW + 7u) / 8u, (diH + 7u) / 8u, 1);
+            const UINT tileX = (stage == StageRestirDiDenoise) ? 16u : 8u;
+            commands.Dispatch((dispW + tileX - 1u) / tileX, (diH + 7u) / 8u, 1);
         };
 
         if (slot.timestampHeap) commands.EndQuery(slot.timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 7);
@@ -3861,26 +3944,34 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
                     || !use(*targets.directSpecular.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiSpecRawRead")
                     || !use(*targets.diDiffHistory[prevDi].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiDiffHistPrevRead")
                     || !use(*targets.diSpecHistory[prevDi].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiSpecHistPrevRead")
+                    || !use(*targets.visMoments[currGeomSlot].Get(),
+                            diWriteGeom ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            "RT.DiCurrGeomAccess")
                     || !use(*targets.diDiffHistory[currDi].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.DiDiffHistCurrWrite")
-                    || !use(*targets.diSpecHistory[currDi].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.DiSpecHistCurrWrite"))
+                    || !use(*targets.diSpecHistory[currDi].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.DiSpecHistCurrWrite")
+                    || !use(*targets.visRaw.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.DiVarWrite"))
                 {
                     return false;
                 }
             }
-            dispatchDiPass(StageRestirDiDenoise, 14, cbStep, diW, 0);
+            dispatchDiPass(StageRestirDiDenoise, 14, cbStep, diW, diWriteGeom ? 2u : 0u);
             {
                 D3D12BarrierBatchScope b14To15(states, commands);
                 if (!uavBarrier(*targets.diDiffHistory[currDi].Get(), "RT.DiDiffHistSync")
                     || !uavBarrier(*targets.diSpecHistory[currDi].Get(), "RT.DiSpecHistSync")
+                    || !uavBarrier(*targets.visRaw.Get(), "RT.DiVarSync")
+                    || (diWriteGeom && (!uavBarrier(*targets.visMoments[currGeomSlot].Get(), "RT.DiCurrGeomSync")
+                        || !use(*targets.visMoments[currGeomSlot].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiCurrGeomRead")))
                     || !use(*targets.diDiffHistory[currDi].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiDiffHistCurrRead")
                     || !use(*targets.diSpecHistory[currDi].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiSpecHistCurrRead")
+                    || !use(*targets.visRaw.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiVarRead")
                     || !use(*targets.directDiffuse.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.DiFinalDiffWrite")
                     || !use(*targets.directSpecular.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.DiFinalSpecWrite"))
                 {
                     return false;
                 }
             }
-            dispatchDiPass(StageRestirDiDenoise, 15, 1u, diW, 1);
+            dispatchDiPass(StageRestirDiSpatialFilter, 15, 1u, diW, 1u);
             {
                 D3D12BarrierBatchScope b15Sync(states, commands);
                 if (!uavBarrier(*targets.directDiffuse.Get(), "RT.DiFinalDiffSync")
@@ -3889,6 +3980,8 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
                     return false;
                 }
             }
+            if (diWriteGeom)
+                targets.visHistoryIndex = currGeomSlot;
         }
 
         if (slot.timestampHeap && slot.timestampReadback)

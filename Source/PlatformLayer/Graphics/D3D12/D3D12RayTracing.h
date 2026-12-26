@@ -9,6 +9,7 @@
 #include <vector>
 
 struct D3D12Context;
+struct D3D12TransientAliasSlot;
 
 struct alignas(16) D3D12RayTracingInstanceData
 {
@@ -78,6 +79,8 @@ struct D3D12RayTracingTargets
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> specPing;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> giPing;
     Microsoft::WRL::ComPtr<ID3D12Resource> radianceCache; // 65536 * 16B = 1 MiB L2-resident world-space hash cache
+    std::shared_ptr<D3D12TransientAliasSlot> transientTexSlot; // 跨阶段无重叠瞬态纹理共享物理槽 (visRaw / diReservoirTemp / sourceHdr)
+    UINT64 transientTexSlotBytes = 0;
     std::shared_ptr<D3D12RayTracingNeuralTargets> neural;
 
     // 阶段 ③：水面与透明玻璃混合 DXR 反射目标（单张 32-bit R10G10B10A2 紧凑法线+粗糙度预绘，仅在透明反射激活时懒分配）

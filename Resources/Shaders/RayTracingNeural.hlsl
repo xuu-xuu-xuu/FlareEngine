@@ -260,52 +260,50 @@ float ComputeScreenMotionSpeed(int2 fullPx, float viewDist)
     return saturate(length(uv - prevUv) * 20.0);
 }
 
-// 对半屏 2x2 块执行有效像素平均汇聚（与 PyTorch F.avg_pool2d(x*v)/avg_pool2d(v) 完全一致）
+// 对半屏 2x2 块执行对角分层 2 点平均汇聚（较 4 点削减 50% 纹理与对数开销，4x4 感受野仍保持 8 点均匀覆盖）
 void GatherIndQuarter16(int2 qCoord, int2 halfExtent, bool useMotion, out Half8 f0, out Half8 f1)
 {
     float4 s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+    float3 worldNSum = 0.0;
     float wCnt = 0.0;
     int2 hBase = qCoord * 2;
-    [unroll] for (int oy = 0; oy <= 1; ++oy)
+    int parity = (qCoord.x + qCoord.y) & 1;
+    [unroll] for (int s = 0; s < 2; ++s)
     {
-        [unroll] for (int ox = 0; ox <= 1; ++ox)
+        int2 srcHalf = min(hBase + int2(s, s ^ parity), halfExtent - 1);
+        float4 sHist = texHistA.Load(int3(srcHalf, 0));
+        float viewDist = sHist.w;
+        if (viewDist <= 0.0 || !isfinite(viewDist)) continue;
+        viewDist = min(viewDist, 65000.0);
+        sHist.rgb = select(isfinite(sHist.rgb), clamp(sHist.rgb, -65000.0, 65000.0), float3(0.0, 0.0, 0.0));
+
+        float4 gHist = texHistB.Load(int3(srcHalf, 0));
+        gHist.rgb = select(isfinite(gHist.rgb), clamp(gHist.rgb, 0.0, 65000.0), float3(0.0, 0.0, 0.0));
+        float2 hitT = texHitHist.Load(int3(srcHalf, 0));
+        hitT = select(isfinite(hitT), clamp(hitT, 0.0, 65000.0), float2(0.0, 0.0));
+        float4 mom = texMoments.Load(int3(srcHalf, 0));
+
+        int2 fullPx = HalfToFullPixel(srcHalf, rtFlags.x);
+        worldNSum += DecodeOctNormal(mom.xy);
+        float matA = sceneMaterial.Load(int3(fullPx, 0)).a;
+        uint code = matA >= 0.0 ? uint(round(matA)) : 16u;
+        float rough = max(0.045, float(code % 32u) / 31.0);
+
+        float c14 = 0.0, c15 = 0.0;
+        if (useMotion)
         {
-            int2 srcHalf = min(hBase + int2(ox, oy), halfExtent - 1);
-            float4 sHist = texHistA.Load(int3(srcHalf, 0));
-            float viewDist = sHist.w;
-            if (viewDist <= 0.0 || !isfinite(viewDist)) continue;
-            viewDist = min(viewDist, 65000.0);
-            sHist.rgb = select(isfinite(sHist.rgb), clamp(sHist.rgb, -65000.0, 65000.0), float3(0.0, 0.0, 0.0));
-
-            float4 gHist = texHistB.Load(int3(srcHalf, 0));
-            gHist.rgb = select(isfinite(gHist.rgb), clamp(gHist.rgb, 0.0, 65000.0), float3(0.0, 0.0, 0.0));
-            float2 hitT = texHitHist.Load(int3(srcHalf, 0));
-            hitT = select(isfinite(hitT), clamp(hitT, 0.0, 65000.0), float2(0.0, 0.0));
-            float4 mom = texMoments.Load(int3(srcHalf, 0));
-
-            int2 fullPx = HalfToFullPixel(srcHalf, rtFlags.x);
-            float3 worldN = DecodeOctNormal(mom.xy);
-            float3 viewN = SafeUnit(mul((float3x3)rtViewFromWorld, worldN), float3(0.0, 0.0, 1.0));
-            float matA = sceneMaterial.Load(int3(fullPx, 0)).a;
-            uint code = matA >= 0.0 ? uint(round(matA)) : 16u;
-            float rough = max(0.045, float(code % 32u) / 31.0);
-
-            float c14 = 0.0, c15 = 0.0;
-            if (useMotion)
-            {
-                c14 = ComputeScreenMotionSpeed(fullPx, viewDist);
-                float2 rawHit = texHitRaw.Load(int3(srcHalf, 0));
-                rawHit = select(isfinite(rawHit), clamp(rawHit, 0.0, 65000.0), float2(0.0, 0.0));
-                c15 = saturate(length(rawHit - hitT) / (viewDist + 0.1));
-            }
-
-            s0 += float4(log(1.0 + max(0.0, gHist.r)), log(1.0 + max(0.0, gHist.g)),
-                         log(1.0 + max(0.0, gHist.b)), SignedLog1p(sHist.r));
-            s1 += float4(SignedLog1p(sHist.g), SignedLog1p(sHist.b), log(1.0 + viewDist), viewN.x);
-            s2 += float4(viewN.y, viewN.z, hitT.y / (hitT.y + viewDist + 1e-4), hitT.x / (hitT.x + viewDist + 1e-4));
-            s3 += float4(rough, saturate(mom.z / 24.0), c14, c15);
-            wCnt += 1.0;
+            c14 = ComputeScreenMotionSpeed(fullPx, viewDist);
+            float2 rawHit = texHitRaw.Load(int3(srcHalf, 0));
+            rawHit = select(isfinite(rawHit), clamp(rawHit, 0.0, 65000.0), float2(0.0, 0.0));
+            c15 = saturate(length(rawHit - hitT) / (viewDist + 0.1));
         }
+
+        s0 += float4(log(1.0 + max(0.0, gHist.r)), log(1.0 + max(0.0, gHist.g)),
+                     log(1.0 + max(0.0, gHist.b)), SignedLog1p(sHist.r));
+        s1 += float4(SignedLog1p(sHist.g), SignedLog1p(sHist.b), log(1.0 + viewDist), 0.0);
+        s2 += float4(0.0, 0.0, hitT.y / (hitT.y + viewDist + 1e-4), hitT.x / (hitT.x + viewDist + 1e-4));
+        s3 += float4(rough, saturate(mom.z / 24.0), c14, c15);
+        wCnt += 1.0;
     }
     if (wCnt < 0.5)
     {
@@ -314,10 +312,17 @@ void GatherIndQuarter16(int2 qCoord, int2 halfExtent, bool useMotion, out Half8 
         return;
     }
     float invC = 1.0 / wCnt;
-    f0.a = float16_t4(clamp(s0 * invC, -60000.0, 60000.0));
-    f0.b = float16_t4(clamp(s1 * invC, -60000.0, 60000.0));
-    f1.a = float16_t4(clamp(s2 * invC, -60000.0, 60000.0));
-    f1.b = float16_t4(clamp(s3 * invC, -60000.0, 60000.0));
+    float3 viewN = SafeUnit(mul((float3x3)rtViewFromWorld, SafeUnit(worldNSum, float3(0.0, 1.0, 0.0))), float3(0.0, 0.0, 1.0));
+    s0 *= invC;
+    s1 *= invC;
+    s2 *= invC;
+    s3 *= invC;
+    s1.w = viewN.x;
+    s2.xy = viewN.yz;
+    f0.a = float16_t4(clamp(s0, -60000.0, 60000.0));
+    f0.b = float16_t4(clamp(s1, -60000.0, 60000.0));
+    f1.a = float16_t4(clamp(s2, -60000.0, 60000.0));
+    f1.b = float16_t4(clamp(s3, -60000.0, 60000.0));
 }
 
 // ============================================================================
@@ -742,19 +747,33 @@ void CSIndPassA(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID,
     float3 giSum = centerGi * w0Gi;
     float giWSum = w0Gi;
     float minCrossCos = 1.0;
+    float4 crossSpH[4];
+    float crossCosN[4];
 
     [unroll] for (int idx = 0; idx < 12; ++idx)
     {
         int ring = idx >> 2;
         int2 q = clamp(halfPixel + giOffsA[idx], int2(0, 0), halfExtent - 1);
-        float zTap = texHistA.Load(int3(q, 0)).w;
+        float4 spTap = texHistA.Load(int3(q, 0));
+        float zTap = spTap.w;
+        if (idx < 4)
+        {
+            crossSpH[idx] = spTap;
+            crossCosN[idx] = 0.0;
+        }
         if (zTap <= 0.0) continue;
-        float3 nTap = DecodeOctNormal(texMoments.Load(int3(q, 0)).xy);
-        float cosN = saturate(dot(n0, nTap));
-        if (idx < 4) minCrossCos = min(minCrossCos, cosN);
         float dist = giDistsA[ring];
         float dzEff = max(0.0, abs(zTap - z0) - slopePerPx * dist);
         float dz = dzEff * invSigmaZGiA;
+        if (idx >= 4 && dz > 4.0) continue;
+        float3 nTap = DecodeOctNormal(texMoments.Load(int3(q, 0)).xy);
+        float cosN = saturate(dot(n0, nTap));
+        if (idx < 4)
+        {
+            crossCosN[idx] = cosN;
+            minCrossCos = min(minCrossCos, cosN);
+        }
+        if (dz > 4.0 || cosN < 0.55) continue;
         float rRat = dist * invRGiEnv;
         float w = wRingGiA[ring] * exp2(-0.72134752 * (dz * dz + rRat * rRat)) * FastPow16(cosN);
         giSum += texHistB.Load(int3(q, 0)).rgb * w;
@@ -817,14 +836,29 @@ void CSIndPassA(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID,
         [unroll] for (int idx = 0; idx < 12; ++idx)
         {
             int ring = idx >> 2;
-            int2 q = clamp(halfPixel + spOffsA[idx], int2(0, 0), halfExtent - 1);
-            float4 tSpH = texHistA.Load(int3(q, 0));
-            if (tSpH.w <= 0.0) continue;
-            float3 nTap = DecodeOctNormal(texMoments.Load(int3(q, 0)).xy);
-            float cosN = saturate(dot(n0, nTap));
             float dist = spDistsA[ring];
-            float dzEff = max(0.0, abs(tSpH.w - z0) - slopePerPx * dist);
-            float dz = dzEff * invSigmaZSpec;
+            float4 tSpH;
+            float cosN;
+            float dz;
+            if (idx < 4)
+            {
+                tSpH = crossSpH[idx];
+                if (tSpH.w <= 0.0) continue;
+                dz = max(0.0, abs(tSpH.w - z0) - slopePerPx * dist) * invSigmaZSpec;
+                if (dz > 4.0) continue;
+                cosN = crossCosN[idx];
+            }
+            else
+            {
+                int2 q = clamp(halfPixel + spOffsA[idx], int2(0, 0), halfExtent - 1);
+                tSpH = texHistA.Load(int3(q, 0));
+                if (tSpH.w <= 0.0) continue;
+                dz = max(0.0, abs(tSpH.w - z0) - slopePerPx * dist) * invSigmaZSpec;
+                if (dz > 4.0) continue;
+                float3 nTap = DecodeOctNormal(texMoments.Load(int3(q, 0)).xy);
+                cosN = saturate(dot(n0, nTap));
+            }
+            if (cosN < 0.65) continue;
             float rRatio = dist * invRSpecA;
             float w = wRingSpA[ring] * exp2(-0.72134752 * (dz * dz + rRatio * rRatio) + log2(max(1e-4, cosN)) * specNPow);
             spSum += CompressSpecHdr(tSpH.rgb) * w;
@@ -990,17 +1024,27 @@ void CSApplyNeuralKernel(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThr
     float w0Gi = giW[0] + 1e-4;
     float3 giSum = cPreGi * w0Gi;
     float giWSum = w0Gi;
+    float crossZ[4];
+    float crossCosNB[4];
 
     [unroll] for (int idx = 1; idx < 13; ++idx)
     {
         int2 q = clamp(halfPixel + giOffsB[idx - 1], int2(0, 0), halfExtent - 1);
         float zTap = texHistA.Load(int3(q, 0)).w;
+        if (idx <= 4)
+        {
+            crossZ[idx - 1] = zTap;
+            crossCosNB[idx - 1] = 0.0;
+        }
         if (zTap <= 0.0) continue;
-        float3 nTap = DecodeOctNormal(texMoments.Load(int3(q, 0)).xy);
-        float cosN = saturate(dot(n0, nTap));
         float dist = (idx <= 4) ? 1.0 : ((idx <= 8) ? float(dGiB1) : (1.41421356 * float(dGiB2)));
         float dzEff = max(0.0, abs(zTap - z0) - slopePerPx * dist);
         float dz = dzEff * invSigmaZGiB;
+        if (idx > 4 && dz > 4.0) continue;
+        float3 nTap = DecodeOctNormal(texMoments.Load(int3(q, 0)).xy);
+        float cosN = saturate(dot(n0, nTap));
+        if (idx <= 4) crossCosNB[idx - 1] = cosN;
+        if (dz > 4.0 || cosN < 0.55) continue;
         float rRat = dist * invRGiB;
         float3 tapPre = texHistB.Load(int3(q, 0)).rgb;
         float tapLum = dot(tapPre, float3(0.2126, 0.7152, 0.0722));
@@ -1082,12 +1126,27 @@ void CSApplyNeuralKernel(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThr
                 rRatSq = BaseSpBRatSq[idx - 5];
             }
             int2 q = clamp(halfPixel + off, int2(0, 0), halfExtent - 1);
-            float zTap = texHistA.Load(int3(q, 0)).w;
-            if (zTap <= 0.0) continue;
-            float3 nTap = DecodeOctNormal(texMoments.Load(int3(q, 0)).xy);
-            float cosN = saturate(dot(n0, nTap));
-            float dzEff = max(0.0, abs(zTap - z0) - slopePerPx * tapDist);
-            float dz = dzEff * invSigmaZSpec;
+            float zTap;
+            float cosN;
+            float dz;
+            if (idx <= 4)
+            {
+                zTap = crossZ[idx - 1];
+                if (zTap <= 0.0) continue;
+                dz = max(0.0, abs(zTap - z0) - slopePerPx * tapDist) * invSigmaZSpec;
+                if (dz > 4.0) continue;
+                cosN = crossCosNB[idx - 1];
+            }
+            else
+            {
+                zTap = texHistA.Load(int3(q, 0)).w;
+                if (zTap <= 0.0) continue;
+                dz = max(0.0, abs(zTap - z0) - slopePerPx * tapDist) * invSigmaZSpec;
+                if (dz > 4.0) continue;
+                float3 nTap = DecodeOctNormal(texMoments.Load(int3(q, 0)).xy);
+                cosN = saturate(dot(n0, nTap));
+            }
+            if (cosN < 0.65) continue;
             float w = spW[idx] * exp2(-0.72134752 * (dz * dz + rRatSq) + log2(max(1e-4, cosN)) * specNPow);
             specSum += texSpecPre.Load(int3(q, 0)).rgb * w;
             specWSum += w;
@@ -1136,11 +1195,11 @@ Half8 GatherVisQuarter8(int2 qCoord, int2 visExtent)
     int2 vBase = qCoord * 4;
     float aoSum = 0.0, shSum = 0.0, stdSum = 0.0, penMax = 0.0, lenSum = 0.0, wCnt = 0.0;
     float3 nSum = 0.0;
-    [unroll] for (int oy = 0; oy < 4; ++oy)
+    [unroll] for (int oy = 0; oy < 2; ++oy)
     {
-        [unroll] for (int ox = 0; ox < 4; ++ox)
+        [unroll] for (int ox = 0; ox < 2; ++ox)
         {
-            int2 vp = min(vBase + int2(ox, oy), visExtent - 1);
+            int2 vp = min(vBase + int2(ox * 2 + (oy & 1), oy * 2), visExtent - 1);
             float z;
             float2 octN;
             UnpackVisGeomN(texVisGeomU.Load(int3(vp, 0)), z, octN);
@@ -1320,6 +1379,7 @@ void CSVisPassA(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID,
     int eW = int(neuralDims.z);
     int eH = int(neuralDims.w);
     int2 visExtent = int2(rtVisViewport.xy);
+    int2 maxVisPx = visExtent - 1;
     float scaleX = float(eW) * rtVisViewport.z;
     float scaleY = float(eH) * rtVisViewport.w;
     int eBaseX = int(floor((float(groupId.x * 16u) + 0.5) * scaleX - 0.5));
@@ -1341,8 +1401,8 @@ void CSVisPassA(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID,
     if (any(visPixel >= visExtent)) return;
 
     float z0;
-    float2 octN0;
-    UnpackVisGeomN(texVisGeomU.Load(int3(visPixel, 0)), z0, octN0);
+    float2 cOctN;
+    UnpackVisGeomN(texVisGeomU.Load(int3(visPixel, 0)), z0, cOctN);
     if (z0 <= 0.0)
     {
         outVisScratchU[visPixel] = PackVisHistN(1.0, 1.0, 0.0, 0.0, 0.0);
@@ -1353,7 +1413,14 @@ void CSVisPassA(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID,
     UnpackVisHistN(texVisHistU.Load(int3(visPixel, 0)), cAo, cSh, variance, penumbra, histLen);
     histLen = max(1.0, histLen);
     variance = max(1e-5, variance);
-    float3 n0 = DecodeOctNormal(octN0);
+    float3 n0 = DecodeOctNormal(cOctN);
+    bool doAo = (rtFlags.z != 0u);
+    bool doSh = (rtFlags.y != 0u) && (rtSunDirection.w > 0.5);
+    if (!doAo && !doSh)
+    {
+        outVisScratchU[visPixel] = PackVisHistN(cAo, cSh, variance * 0.4, penumbra, histLen);
+        return;
+    }
 
     float fx = (float(visPixel.x) + 0.5) * scaleX - 0.5;
     float fy = (float(visPixel.y) + 0.5) * scaleY - 0.5;
@@ -1375,23 +1442,29 @@ void CSVisPassA(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID,
     float focalPx = 0.5 * visH * abs(rtClipFromView[1][1]);
     float visDisocc = 1.0 + 0.85 * saturate(1.0 - (histLen - 1.0) * 0.30);
     float histShrink = lerp(1.0, 0.75, saturate((histLen - 1.0) * 0.1)) * visDisocc;
-    float rAoBase = clamp((rtTracingParams.x * focalPx / max(z0, 0.25)) * 0.085 * histShrink, 2.0 * hScale, 13.0 * hScale);
-    float rShA = min(penumbra * 0.16 * visH, 15.0 * hScale);
+    float rAoBase = doAo ? clamp((rtTracingParams.x * focalPx / max(z0, 0.25)) * 0.085 * histShrink, 2.0 * hScale, 13.0 * hScale) : 0.0;
+    float rShA = doSh ? min(penumbra * 0.16 * visH, 15.0 * hScale) : 0.0;
     float rVisA = max(rAoBase, rShA);
 
-    float aoEdgeScale = 0.4 + 3.6 * Sigmoid(float(vg1.b.x));
-    float shEdgeScale = 0.25 + 3.75 * Sigmoid(float(vg1.b.y));
-    float contactSoft = 0.5 + 1.5 * Sigmoid(float(vg1.b.w));
-
-    float invSigZAo = 1.0 / max(0.02, z0 * 0.025 * aoEdgeScale);
-    float invSigZSh = 1.0 / max(0.015, z0 * 0.020 * shEdgeScale);
-    float shContactLockA = saturate((penumbra * contactSoft + (histLen < 4.5 ? 0.008 : 0.0)) / 0.016);
-    float invShSigVA = 1.44269504 / max(0.05, (0.45 + 3.0 * penumbra) * sqrt(variance) * shEdgeScale + 0.12 * penumbra);
+    float aoEdgeScale = doAo ? (0.4 + 3.6 * Sigmoid(float(vg1.b.x))) : 1.0;
+    float sigZAo = max(0.02, z0 * 0.025 * aoEdgeScale);
+    float invSigZAo = 1.0 / sigZAo;
+    float shEdgeScale = 1.0, sigZSh = 0.0, invSigZSh = 1.0, shContactLockA = 0.0, invShSigVA = 1.0;
+    if (doSh)
+    {
+        shEdgeScale = 0.25 + 3.75 * Sigmoid(float(vg1.b.y));
+        float contactSoft = 0.5 + 1.5 * Sigmoid(float(vg1.b.w));
+        sigZSh = max(0.015, z0 * 0.020 * shEdgeScale);
+        invSigZSh = 1.0 / sigZSh;
+        shContactLockA = saturate((penumbra * contactSoft + (histLen < 4.5 ? 0.008 : 0.0)) / 0.016);
+        invShSigVA = 1.44269504 / max(0.05, (0.45 + 3.0 * penumbra) * sqrt(variance) * shEdgeScale + 0.12 * penumbra);
+    }
+    float maxDzReject = 4.5 * max(doAo ? sigZAo : 0.0, doSh ? sigZSh : 0.0);
 
     float rAoP[4] = { 0.0, clamp(float(vg0.a.x), -20.0, 20.0), clamp(float(vg0.a.y), -20.0, 20.0), clamp(float(vg0.a.z), -20.0, 20.0) };
     float rShP[4] = { 0.0, clamp(float(vg0.a.x), -20.0, 20.0), clamp(float(vg0.a.y), -20.0, 20.0), clamp(float(vg0.a.w), -20.0, 20.0) };
-    Softmax4(rAoP);
-    Softmax4(rShP);
+    if (doAo) Softmax4(rAoP);
+    if (doSh) Softmax4(rShP);
 
     int dA1 = max(1, int(round(rVisA * 0.36)));
     int dA2 = max(2, int(round(rVisA * 0.92)));
@@ -1400,6 +1473,29 @@ void CSVisPassA(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID,
         int2(-dA1, -dA1), int2(dA1, -dA1), int2(-dA1, dA1), int2(dA1, dA1),
         int2(-dA2, 0), int2(dA2, 0), int2(0, -dA2), int2(0, dA2)
     };
+
+    // 已收敛无遮挡开阔平面快速路径：仅探测外环 4 个正交点，若均无遮挡则跳过 12-tap exp2
+    if (!doSh && cAo >= 0.996 && variance <= 0.0012 && histLen >= 10.0)
+    {
+        bool openFlat = true;
+        [unroll] for (int p = 8; p < 12; ++p)
+        {
+            int2 qp = clamp(visPixel + offsA[p], int2(0, 0), maxVisPx);
+            float pZ;
+            float2 pOctN;
+            UnpackVisGeomN(texVisGeomU.Load(int3(qp, 0)), pZ, pOctN);
+            if (pZ <= 0.0 || abs(pZ - z0) > maxDzReject) continue;
+            if (dot(n0, DecodeOctNormal(pOctN)) < 0.75) continue;
+            float pAo = float(texVisHistU.Load(int3(qp, 0)) & 511u) * (1.0 / 511.0);
+            if (pAo < 0.996) { openFlat = false; break; }
+        }
+        if (openFlat)
+        {
+            outVisScratchU[visPixel] = PackVisHistN(cAo, cSh, 0.0, 0.0, histLen);
+            return;
+        }
+    }
+
     float distsA[3] = { 1.0, 1.41421356 * float(dA1), float(dA2) };
     float invRAo = 1.0 / max(rAoBase, 0.5);
     float invRSh = 1.0 / max(rShA, 0.35);
@@ -1413,40 +1509,45 @@ void CSVisPassA(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID,
     [unroll] for (int idx = 0; idx < 12; ++idx)
     {
         int ring = idx >> 2;
-        int2 q = clamp(visPixel + offsA[idx], int2(0, 0), visExtent - 1);
+        int2 qc = clamp(visPixel + offsA[idx], int2(0, 0), maxVisPx);
         float qZ;
         float2 qOctN;
-        UnpackVisGeomN(texVisGeomU.Load(int3(q, 0)), qZ, qOctN);
+        UnpackVisGeomN(texVisGeomU.Load(int3(qc, 0)), qZ, qOctN);
         if (qZ <= 0.0) continue;
+        float dz = abs(qZ - z0);
+        if (dz > maxDzReject) continue;
         float cosN = saturate(dot(n0, DecodeOctNormal(qOctN)));
         if (cosN < 0.75) continue;
 
         float qAo, qSh, qVar, qPen, qLen;
-        UnpackVisHistN(texVisHistU.Load(int3(q, 0)), qAo, qSh, qVar, qPen, qLen);
+        UnpackVisHistN(texVisHistU.Load(int3(qc, 0)), qAo, qSh, qVar, qPen, qLen);
 
         float wN = FastPow16(cosN);
         wN = wN * wN;
-        float dz = abs(qZ - z0);
         float dist = distsA[ring];
 
-        float dzAo = dz * invSigZAo;
-        float rRatAo = dist * invRAo;
-        float wAo = (rAoP[ring + 1] * 0.25) * wN * exp2(-0.72134752 * (dzAo * dzAo + rRatAo * rRatAo));
-        aoSum += qAo * wAo;
-        aoWSum += wAo;
-
-        float dzSh = dz * invSigZSh;
-        float wZSh = exp2(-0.72134752 * dzSh * dzSh);
-        float rRatSh = dist * invRSh;
-        float wSh = (rShP[ring + 1] * 0.25) * wN * exp2(-0.72134752 * (dzSh * dzSh + rRatSh * rRatSh) - abs(qSh - cSh) * invShSigVA) * shContactLockA;
-        shSum += qSh * wSh;
-        shWSum += wSh;
-
-        outPen = max(outPen, qPen * wN * wZSh * 0.95);
+        if (doAo)
+        {
+            float dzAo = dz * invSigZAo;
+            float rRatAo = dist * invRAo;
+            float wAo = (rAoP[ring + 1] * 0.25) * wN * exp2(-0.72134752 * (dzAo * dzAo + rRatAo * rRatAo));
+            aoSum += qAo * wAo;
+            aoWSum += wAo;
+        }
+        if (doSh)
+        {
+            float dzSh = dz * invSigZSh;
+            float wZSh = exp2(-0.72134752 * dzSh * dzSh);
+            float rRatSh = dist * invRSh;
+            float wSh = (rShP[ring + 1] * 0.25) * wN * exp2(-0.72134752 * (dzSh * dzSh + rRatSh * rRatSh) - abs(qSh - cSh) * invShSigVA) * shContactLockA;
+            shSum += qSh * wSh;
+            shWSum += wSh;
+            outPen = max(outPen, qPen * wN * wZSh * 0.95);
+        }
     }
 
-    float aoA = saturate(aoSum / max(1e-6, aoWSum));
-    float shA = saturate(shSum / max(1e-6, shWSum));
+    float aoA = doAo ? saturate(aoSum / max(1e-6, aoWSum)) : cAo;
+    float shA = doSh ? saturate(shSum / max(1e-6, shWSum)) : cSh;
     outVisScratchU[visPixel] = PackVisHistN(aoA, shA, variance * 0.4, outPen, histLen);
 }
 
@@ -1458,6 +1559,7 @@ void CSApplyVisNeural(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
     int eW = int(neuralDims.z);
     int eH = int(neuralDims.w);
     int2 visExtent = int2(rtVisViewport.xy);
+    int2 maxVisPx = visExtent - 1;
     float scaleX = float(eW) * rtVisViewport.z;
     float scaleY = float(eH) * rtVisViewport.w;
     int eBaseX = int(floor((float(groupId.x * 16u) + 0.5) * scaleX - 0.5));
@@ -1481,8 +1583,8 @@ void CSApplyVisNeural(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
     uint visScale = max(1u, rtExtraFlags.z);
     int2 fullExtent = int2(rtViewport.xy);
     float z0;
-    float2 octN0;
-    UnpackVisGeomN(texVisGeomU.Load(int3(visPixel, 0)), z0, octN0);
+    float2 cOctN;
+    UnpackVisGeomN(texVisGeomU.Load(int3(visPixel, 0)), z0, cOctN);
 
     if (z0 <= 0.0)
     {
@@ -1507,7 +1609,9 @@ void CSApplyVisNeural(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
     UnpackVisHistN(texVisHistU.Load(int3(visPixel, 0)), cAo, cSh, varA, penA, histLen);
     histLen = max(1.0, histLen);
     varA = max(1e-5, varA);
-    float3 n0 = DecodeOctNormal(octN0);
+    float3 n0 = DecodeOctNormal(cOctN);
+    bool doAo = (rtFlags.z != 0u);
+    bool doSh = (rtFlags.y != 0u) && (rtSunDirection.w > 0.5);
 
     float fx = (float(visPixel.x) + 0.5) * scaleX - 0.5;
     float fy = (float(visPixel.y) + 0.5) * scaleY - 0.5;
@@ -1524,24 +1628,54 @@ void CSApplyVisNeural(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
     Half8 vg0 = BilerpVisLog(i00, i10, i01, i11, 0u, wx, wy);
     Half8 vg1 = BilerpVisLog(i00, i10, i01, i11, 1u, wx, wy);
 
+    float aoGain = doAo ? (0.92 + 0.16 * Sigmoid(float(vg1.b.z))) : 1.0;
+    float shEdgeScale = 1.0, sigZSh = 0.0, invSigZSh = 1.0, shContactLockB = 0.0, invShSigVB = 1.0;
+    if (doSh)
+    {
+        shEdgeScale = 0.25 + 3.75 * Sigmoid(float(vg1.b.y));
+        float contactSoft = 0.5 + 1.5 * Sigmoid(float(vg1.b.w));
+        sigZSh = max(0.015, z0 * 0.020 * shEdgeScale);
+        invSigZSh = 1.0 / sigZSh;
+        shContactLockB = saturate((penA * contactSoft + (histLen < 4.5 ? 0.008 : 0.0)) / 0.016);
+        invShSigVB = 1.44269504 / max(0.04, (0.35 + 2.5 * penA) * sqrt(varA) * shEdgeScale + 0.10 * penA);
+    }
+    bool doShTap = doSh && (shContactLockB > 1e-5);
+
+    // 经 PassA 12px 宽滤波验证后仍完全无遮挡且低方差的平坦开阔像素，零邻域读取直接输出
+    if (cAo >= 0.996 && varA <= 0.0012 && histLen >= 8.0 && !doShTap)
+    {
+        float fastAo = doAo ? saturate(cAo * aoGain) : cAo;
+        float fastSh = rtFlags.y != 0u ? saturate(lerp(1.0, cSh, saturate(rtStrengths.x))) : cSh;
+        float2 fastVis = float2(fastAo, fastSh);
+        if (visScale <= 1u)
+        {
+            outVisFinal[visPixel] = fastVis;
+        }
+        else
+        {
+            [loop] for (uint sy = 0u; sy < visScale; ++sy)
+                [loop] for (uint sx = 0u; sx < visScale; ++sx)
+                {
+                    int2 dst = visPixel * int(visScale) + int2(int(sx), int(sy));
+                    if (all(dst < fullExtent)) outVisFinal[dst] = fastVis;
+                }
+        }
+        return;
+    }
+
     float visH = float(visExtent.y);
     float hScale = visH * (1.0 / 1080.0);
     float focalPx = 0.5 * visH * abs(rtClipFromView[1][1]);
     float visDisocc = 1.0 + 0.85 * saturate(1.0 - (histLen - 1.0) * 0.30);
     float histShrink = lerp(1.0, 0.75, saturate((histLen - 1.0) * 0.1)) * visDisocc;
-    float rAoBase = clamp((rtTracingParams.x * focalPx / max(z0, 0.25)) * 0.085 * histShrink, 2.0 * hScale, 13.0 * hScale);
-    float rShBBase = min(penA * 0.16 * visH, 15.0 * hScale);
+    float rAoBase = doAo ? clamp((rtTracingParams.x * focalPx / max(z0, 0.25)) * 0.085 * histShrink, 2.0 * hScale, 13.0 * hScale) : 0.0;
+    float rShBBase = doSh ? min(penA * 0.16 * visH, 15.0 * hScale) : 0.0;
     float rVisB = max(rAoBase, rShBBase);
 
-    float aoEdgeScale = 0.4 + 3.6 * Sigmoid(float(vg1.b.x));
-    float shEdgeScale = 0.25 + 3.75 * Sigmoid(float(vg1.b.y));
-    float aoGain = 0.92 + 0.16 * Sigmoid(float(vg1.b.z));
-    float contactSoft = 0.5 + 1.5 * Sigmoid(float(vg1.b.w));
-
-    float invSigZAo = 1.0 / max(0.02, z0 * 0.025 * aoEdgeScale);
-    float invSigZSh = 1.0 / max(0.015, z0 * 0.020 * shEdgeScale);
-    float shContactLockB = saturate((penA * contactSoft + (histLen < 4.5 ? 0.008 : 0.0)) / 0.016);
-    float invShSigVB = 1.44269504 / max(0.04, (0.35 + 2.5 * penA) * sqrt(varA) * shEdgeScale + 0.10 * penA);
+    float aoEdgeScale = doAo ? (0.4 + 3.6 * Sigmoid(float(vg1.b.x))) : 1.0;
+    float sigZAo = max(0.02, z0 * 0.025 * aoEdgeScale);
+    float invSigZAo = 1.0 / sigZAo;
+    float maxDzRejectB = 4.5 * max(doAo ? sigZAo : 0.0, doShTap ? sigZSh : 0.0);
 
     float pB[9];
     pB[0] = 0.0;
@@ -1570,37 +1704,43 @@ void CSApplyVisNeural(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThread
 
     [unroll] for (int idx = 1; idx < 9; ++idx)
     {
-        int2 q = clamp(visPixel + offsB[idx - 1], int2(0, 0), visExtent - 1);
+        int2 qc = clamp(visPixel + offsB[idx - 1], int2(0, 0), maxVisPx);
         float qZ;
         float2 qOctN;
-        UnpackVisGeomN(texVisGeomU.Load(int3(q, 0)), qZ, qOctN);
+        UnpackVisGeomN(texVisGeomU.Load(int3(qc, 0)), qZ, qOctN);
         if (qZ <= 0.0) continue;
+        float dz = abs(qZ - z0);
+        if (dz > maxDzRejectB) continue;
         float cosN = saturate(dot(n0, DecodeOctNormal(qOctN)));
         if (cosN < 0.75) continue;
 
         float qAo, qSh, qVar, qPen, qLen;
-        UnpackVisHistN(texVisHistU.Load(int3(q, 0)), qAo, qSh, qVar, qPen, qLen);
+        UnpackVisHistN(texVisHistU.Load(int3(qc, 0)), qAo, qSh, qVar, qPen, qLen);
 
         float wN = FastPow16(cosN);
         wN = wN * wN;
-        float dz = abs(qZ - z0);
         float dist = (idx <= 4) ? float(dB1) : (1.41421356 * float(dB2));
 
-        float dzAo = dz * invSigZAo;
-        float rRatAo = dist * invRAoB;
-        float wAo = pB[idx] * wN * exp2(-0.72134752 * (dzAo * dzAo + rRatAo * rRatAo));
-        aoSum += qAo * wAo;
-        aoWSum += wAo;
-
-        float dzSh = dz * invSigZSh;
-        float rRatSh = dist * invRShB;
-        float wSh = pB[idx] * wN * exp2(-0.72134752 * (dzSh * dzSh + rRatSh * rRatSh) - abs(qSh - cSh) * invShSigVB) * shContactLockB;
-        shSum += qSh * wSh;
-        shWSum += wSh;
+        if (doAo)
+        {
+            float dzAo = dz * invSigZAo;
+            float rRatAo = dist * invRAoB;
+            float wAo = pB[idx] * wN * exp2(-0.72134752 * (dzAo * dzAo + rRatAo * rRatAo));
+            aoSum += qAo * wAo;
+            aoWSum += wAo;
+        }
+        if (doShTap)
+        {
+            float dzSh = dz * invSigZSh;
+            float rRatSh = dist * invRShB;
+            float wSh = pB[idx] * wN * exp2(-0.72134752 * (dzSh * dzSh + rRatSh * rRatSh) - abs(qSh - cSh) * invShSigVB) * shContactLockB;
+            shSum += qSh * wSh;
+            shWSum += wSh;
+        }
     }
 
-    float outAo = saturate((aoSum / max(1e-6, aoWSum)) * aoGain);
-    float filteredSh = saturate(shSum / max(1e-6, shWSum));
+    float outAo = doAo ? saturate((aoSum / max(1e-6, aoWSum)) * aoGain) : cAo;
+    float filteredSh = doShTap ? saturate(shSum / max(1e-6, shWSum)) : cSh;
     float outShadow = rtFlags.y != 0u ? saturate(lerp(1.0, filteredSh, saturate(rtStrengths.x))) : filteredSh;
     float2 outVis = float2(outAo, outShadow);
 

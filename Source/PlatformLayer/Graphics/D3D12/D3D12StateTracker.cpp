@@ -170,17 +170,22 @@ void D3D12StateRecording::EmitOrQueue(ID3D12GraphicsCommandList& commands,const 
     }
     if(batchCommands_&&batchCommands_!=&commands)FlushBarriers();
     batchCommands_=&commands;
-    ID3D12Resource* target=nullptr;
-    if(barrier.Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)target=barrier.Transition.pResource;
-    else if(barrier.Type==D3D12_RESOURCE_BARRIER_TYPE_UAV)target=barrier.UAV.pResource;
-    else if(barrier.Type==D3D12_RESOURCE_BARRIER_TYPE_ALIASING)target=barrier.Aliasing.pResourceAfter;
-    if(target)
+    ID3D12Resource* targetA=nullptr;
+    ID3D12Resource* targetB=nullptr;
+    if(barrier.Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)targetA=barrier.Transition.pResource;
+    else if(barrier.Type==D3D12_RESOURCE_BARRIER_TYPE_UAV)targetA=barrier.UAV.pResource;
+    else if(barrier.Type==D3D12_RESOURCE_BARRIER_TYPE_ALIASING){targetA=barrier.Aliasing.pResourceAfter;targetB=barrier.Aliasing.pResourceBefore;}
+    if(targetA||targetB)
     {
-        const bool conflict=std::any_of(pendingBarriers_.begin(),pendingBarriers_.end(),[target](const D3D12_RESOURCE_BARRIER& b){
-            if(b.Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)return b.Transition.pResource==target;
-            if(b.Type==D3D12_RESOURCE_BARRIER_TYPE_UAV)return b.UAV.pResource==target;
-            if(b.Type==D3D12_RESOURCE_BARRIER_TYPE_ALIASING)return b.Aliasing.pResourceBefore==target||b.Aliasing.pResourceAfter==target;
+        const auto touches=[](const D3D12_RESOURCE_BARRIER& b,ID3D12Resource* r){
+            if(!r)return false;
+            if(b.Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)return b.Transition.pResource==r;
+            if(b.Type==D3D12_RESOURCE_BARRIER_TYPE_UAV)return b.UAV.pResource==r;
+            if(b.Type==D3D12_RESOURCE_BARRIER_TYPE_ALIASING)return b.Aliasing.pResourceBefore==r||b.Aliasing.pResourceAfter==r;
             return false;
+        };
+        const bool conflict=std::any_of(pendingBarriers_.begin(),pendingBarriers_.end(),[&](const D3D12_RESOURCE_BARRIER& b){
+            return touches(b,targetA)||touches(b,targetB);
         });
         if(conflict||pendingBarriers_.size()>=64)FlushBarriers();
     }
