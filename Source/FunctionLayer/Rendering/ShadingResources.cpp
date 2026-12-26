@@ -246,7 +246,8 @@ bool ShadingResourceCache::Prepare(const FrameData& frame,const CameraSnapshot& 
             std::stable_sort(lights.begin(),lights.end(),[](const auto* a,const auto* b){return a->entity<b->entity;});unsigned count=0;
             for(const auto* light:lights)
             {
-                if(!ValidRectangle(light->emitter)){Fallback(diagnostics,"invalid rectangle emitter");continue;}if(count==4){Fallback(diagnostics,"rectangle light limit 4");break;}
+                if(!ValidRectangle(light->emitter)){Fallback(diagnostics,"invalid rectangle emitter");continue;}
+                if(count==4){if(!frame.rayTracing.RestirDiEnabled())Fallback(diagnostics,"rectangle light limit 4");break;}
                 const auto& e=light->emitter;result.constants.rectCenter[count]={e.center.x,e.center.y,e.center.z,0};result.constants.rectHalfU[count]={e.halfU.x,e.halfU.y,e.halfU.z,0};
                 result.constants.rectHalfV[count]={e.halfV.x,e.halfV.y,e.halfV.z,0};result.constants.rectRadiance[count]={e.radiance.x,e.radiance.y,e.radiance.z,0};++count;
             }

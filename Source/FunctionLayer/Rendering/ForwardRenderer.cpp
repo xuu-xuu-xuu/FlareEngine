@@ -36,6 +36,25 @@ rhi::ForwardLighting PrepareForwardLighting(std::span<const LightInstance> light
             rhi::PointLight point;const auto position=TransformPoint(instance->world,{});
             point.position={limited(position.x,-1e6,1e6),limited(position.y,-1e6,1e6),limited(position.z,-1e6,1e6)};
             point.radiance=radiance;point.range=limited(light.range,0.05,10000);
+            Vec3 spotDir{0,0,-1};
+            float innerCos=1.f,outerCos=1.f;
+            if(light.type==LightType::Spot)
+            {
+                spotDir=Normalize(TransformVector(instance->world,{0,0,-1}));
+                if(!IsFinite(spotDir)||LengthSquared(spotDir)<.99f)
+                {asset_io::Diagnostic(diagnostics,"Rendering.LightInvalid",std::to_string(instance->entity),true);continue;}
+                innerCos=std::cos(light.innerAngle);outerCos=std::cos(light.outerAngle);
+            }
+            if(frame.rtLocalLights.size()<4096u&&(radiance.x>0.f||radiance.y>0.f||radiance.z>0.f))
+            {
+                rhi::RtPolymorphicLight poly{};
+                poly.posRadius={point.position.x,point.position.y,point.position.z,point.range};
+                poly.radianceType={point.radiance.x,point.radiance.y,point.radiance.z,light.type==LightType::Spot?1.f:0.f};
+                const float softR=std::clamp(point.range*0.015f,0.02f,0.16f);
+                poly.dirSoftRadius={spotDir.x,spotDir.y,spotDir.z,softR};
+                poly.aux0={innerCos,outerCos,0.f,0.f};
+                frame.rtLocalLights.push_back(poly);
+            }
             if(light.type==LightType::Spot||light.castsShadow)
             {
                 if(frame.localLights.size()<rhi::MaximumLocalLights)
@@ -45,10 +64,8 @@ rhi::ForwardLighting PrepareForwardLighting(std::span<const LightInstance> light
                     local.spot=light.type==LightType::Spot;local.castsShadow=light.castsShadow;
                     if(local.spot)
                     {
-                        local.direction=Normalize(TransformVector(instance->world,{0,0,-1}));
-                        if(!IsFinite(local.direction)||LengthSquared(local.direction)<.99f)
-                        {asset_io::Diagnostic(diagnostics,"Rendering.LightInvalid",std::to_string(instance->entity),true);continue;}
-                        local.innerCos=std::cos(light.innerAngle);local.outerCos=std::cos(light.outerAngle);
+                        local.direction=spotDir;
+                        local.innerCos=innerCos;local.outerCos=outerCos;
                     }
                     frame.localLights.push_back(local);
                     continue;
@@ -275,8 +292,9 @@ rhi::Result RecordShadowedFrameGraph(rhi::CommandContext& commands,const rhi::Fo
     graph.Reset();
     width=(std::max)(1u,width);height=(std::max)(1u,height);
     const auto shadowResolution=(std::max)(1u,shadows.resolution);
-    const auto scale=rhi::SceneRasterScale(post&&post->supersample4x,width,height);
-    const auto geometryWidth=width*scale,geometryHeight=height*scale;
+    const auto rasterDims=rhi::ComputeSceneRasterDimensions(
+        post&&post->supersample4x,post&&post->taau,post?post->renderScale:1.0f,width,height);
+    const auto geometryWidth=rasterDims.width,geometryHeight=rasterDims.height;
     const auto sceneColor=graph.AddTexture("SceneColor",{geometryWidth,geometryHeight,1,rhi::TextureFormat::Rgba16Float},true);
     const auto sceneDepth=graph.AddTexture("SceneDepth",{geometryWidth,geometryHeight,1,rhi::TextureFormat::Rgba8,true},true);
     const auto shadowDepth=graph.AddTexture("ShadowDepth",{shadowResolution,shadowResolution,1,rhi::TextureFormat::Rgba8,true},true);

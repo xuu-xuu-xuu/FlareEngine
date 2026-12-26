@@ -149,8 +149,9 @@ bool RecordD3D12IndoorLighting(D3D12Presentation& p,D3D12FrameContext& frame,con
         if(!CreateFrame(p,*device.Get(),color,width,height,frame.indoor,text))return false;
     auto& output=*frame.indoor;
     // 4× 空间采样时栅格是输出两倍；稀疏漫反射按输出尺度取步长，避免重建核在输出上减半而放大采样噪声。
-    const UINT stride=content.post&&content.post->supersample4x?8u:4u;
-    const float shift=content.post&&content.post->supersample4x?3.f:2.f;
+    const bool ssaa4x=content.post&&content.post->supersample4x&&!content.post->taau;
+    const UINT stride=ssaa4x?8u:4u;
+    const float shift=ssaa4x?3.f:2.f;
     const UINT bounceWidth=(width+stride-1)/stride,bounceHeight=(height+stride-1)/stride;
     const bool bounce=indoor.indirect&&indoor.indirectStrength>0;
 

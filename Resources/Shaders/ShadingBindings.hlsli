@@ -19,6 +19,9 @@ cbuffer ShadingMaterialConstants : register(b6)
 Texture2D<float2> screenOcclusionMap : register(t13);
 Texture2D<float> sceneDepthMap : register(t26);
 Texture2D<float4> sceneColorMap : register(t27);
+Texture2D<float4> rtTransparentReflectionMap : register(t32);
+Texture2D<float4> rtDirectDiffuseMap : register(t33);
+Texture2D<float4> rtDirectSpecularMap : register(t34);
 #endif
 Texture2D<float4> directEnergyMap : register(t14);
 Texture2D<float4> diffuseProbeMap : register(t15);
@@ -56,6 +59,91 @@ float2 ScreenOcclusion(float2 pixel,bool transparent)
     float2 value=saturate(screenOcclusionMap.Load(int3(p,0)));
     return transparent?float2(1,1):lerp(float2(1,1),value,step(.5,shadingViewport.zw));
 #endif
+}
+void SampleRtDirectLighting(float2 pixel,out float3 outDiffuse,out float3 outSpecular)
+{
+#ifdef SE_DEPTH_NORMALS
+    outDiffuse=0;outSpecular=0;
+#else
+    uint w=1,h=1;rtDirectDiffuseMap.GetDimensions(w,h);
+    if(w>=uint(max(shadingViewport.x,1.0))&&h>=uint(max(shadingViewport.y,1.0)))
+    {
+        int2 p=clamp((int2)pixel,int2(0,0),int2(int(w)-1,int(h)-1));
+        outDiffuse=max(rtDirectDiffuseMap.Load(int3(p,0)).rgb,0.0);
+        outSpecular=max(rtDirectSpecularMap.Load(int3(p,0)).rgb,0.0);
+    }
+    else
+    {
+        float2 uv=saturate(pixel/max(shadingViewport.xy,1.0));
+        float2 tc=uv*float2(w,h)-0.5;
+        int2 maxP=int2(int(w)-1,int(h)-1);
+        int2 a=clamp((int2)floor(tc),int2(0,0),maxP);
+        int2 b=clamp((int2)floor(tc)+int2(1,1),int2(0,0),maxP);
+        float2 f=saturate(tc-floor(tc));
+        outDiffuse=max(lerp(
+            lerp(rtDirectDiffuseMap.Load(int3(a.x,a.y,0)).rgb,rtDirectDiffuseMap.Load(int3(b.x,a.y,0)).rgb,f.x),
+            lerp(rtDirectDiffuseMap.Load(int3(a.x,b.y,0)).rgb,rtDirectDiffuseMap.Load(int3(b.x,b.y,0)).rgb,f.x),f.y),0.0);
+        outSpecular=max(lerp(
+            lerp(rtDirectSpecularMap.Load(int3(a.x,a.y,0)).rgb,rtDirectSpecularMap.Load(int3(b.x,a.y,0)).rgb,f.x),
+            lerp(rtDirectSpecularMap.Load(int3(a.x,b.y,0)).rgb,rtDirectSpecularMap.Load(int3(b.x,b.y,0)).rgb,f.x),f.y),0.0);
+    }
+#endif
+}
+bool SampleRtTransparentReflection(float2 pixel,float fragDist,out float3 outRefl,out bool outHit)
+{
+    outRefl=float3(0.0,0.0,0.0);
+    outHit=false;
+    bool matched=false;
+#ifndef SE_DEPTH_NORMALS
+    uint w=1,h=1;rtTransparentReflectionMap.GetDimensions(w,h);
+    if(w>1u||h>1u)
+    {
+        if(w>=uint(max(shadingViewport.x,1.0))&&h>=uint(max(shadingViewport.y,1.0)))
+        {
+            int2 p=clamp((int2)pixel,int2(0,0),int2(int(w)-1,int(h)-1));
+            float4 s=rtTransparentReflectionMap.Load(int3(p,0));
+            float sd=abs(s.a);
+            if(sd>0.0&&abs(sd-fragDist)<=max(0.06,fragDist*0.03))
+            {
+                matched=true;
+                outHit=(s.a>0.0);
+                outRefl=outHit?max(s.rgb,0.0):float3(0.0,0.0,0.0);
+            }
+        }
+        else
+        {
+            float2 uv=saturate(pixel/max(shadingViewport.xy,1.0));
+            float2 tc=uv*float2(w,h)-0.5;
+            int2 maxP=int2(int(w)-1,int(h)-1);
+            int2 baseP=(int2)floor(tc);
+            float2 f=saturate(tc-floor(tc));
+            float tol=max(0.08,fragDist*0.035);
+            float3 rgbSum=float3(0.0,0.0,0.0);float hitW=0.0,validW=0.0;
+            [unroll]for(int oy=0;oy<=1;++oy)
+            {
+                [unroll]for(int ox=0;ox<=1;++ox)
+                {
+                    float bw=(ox==0?1.0-f.x:f.x)*(oy==0?1.0-f.y:f.y);
+                    int2 tp=clamp(baseP+int2(ox,oy),int2(0,0),maxP);
+                    float4 s=rtTransparentReflectionMap.Load(int3(tp,0));
+                    float sd=abs(s.a);
+                    if(sd>0.0&&abs(sd-fragDist)<=tol)
+                    {
+                        validW+=bw;
+                        if(s.a>0.0){rgbSum+=max(s.rgb,0.0)*bw;hitW+=bw;}
+                    }
+                }
+            }
+            if(validW>1e-4)
+            {
+                matched=true;
+                outHit=(hitW>1e-4);
+                outRefl=outHit?(rgbSum/validW):float3(0.0,0.0,0.0);
+            }
+        }
+    }
+#endif
+    return matched;
 }
 float3 DiffuseSh(float3 p,float3 n,float3 globalNormal,out bool usedLocal)
 {

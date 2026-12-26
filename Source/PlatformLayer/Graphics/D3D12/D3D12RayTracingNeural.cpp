@@ -32,7 +32,7 @@ constexpr char WeightFileMagicV4[8]{'S', 'E', 'N', 'N', '4', '\0', '\0', '\0'};
 constexpr std::size_t MaxNeuralFileBytes = 16 * 1024 * 1024;
 constexpr UINT64 WeightCbBytes = 16384ull; // 1024 * Half8 = 16 KiB Root SRV StructuredBuffer<uint4> 权重缓冲
 
-constexpr UINT NeuralSrvCount = 14; // t0..t13 (t12/t13 = R32_UINT 压缩可见性历史/几何)
+constexpr UINT NeuralSrvCount = 15; // t0..t14 (t12/t13 = R32_UINT 压缩可见性历史/几何, t14 = RG16F 逐物体运动矢量)
 constexpr UINT NeuralUavCount = 5;  // u0..u4 (u4 = R32_UINT 阶段1 PassA 复用乒乓缓冲)
 constexpr UINT PassDescStride = NeuralSrvCount + NeuralUavCount; // 19 descriptors per dispatch
 constexpr UINT MaxNeuralPassesPerFrame = 11; // 5 Vis + 6 Ind
@@ -275,7 +275,7 @@ Json MakeShaderIdentity(std::span<const std::uint8_t> sourceBytes)
     const std::string sha = flare::Sha256(sourceBytes);
     if (sha.empty()) return {};
     return Json{
-        {"schema", 9},
+        {"schema", 10},
         {"profile", "cs_6_5_reblur_kpn_v4"},
         {"stage_count", StageCount},
         {"source_sha256", sha}
@@ -892,6 +892,10 @@ void WriteNeuralPassDescriptors(ID3D12Device& device, ID3D12DescriptorHeap& heap
     srv2d(11, extraSrv11, DXGI_FORMAT_R16G16B16A16_FLOAT);
     srv2d(12, visHistU, DXGI_FORMAT_R32_UINT);
     srv2d(13, visGeomU, DXGI_FORMAT_R32_UINT);
+    if (depthTarget.velocity && depthTarget.velocityView)
+        device.CopyDescriptorsSimple(1, cpuAt(14), depthTarget.velocityView->Cpu(0), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    else
+        srv2d(14, nullptr, DXGI_FORMAT_R16G16_FLOAT);
 
     D3D12_UNORDERED_ACCESS_VIEW_DESC rawUav{};
     rawUav.Format = DXGI_FORMAT_R32_TYPELESS;

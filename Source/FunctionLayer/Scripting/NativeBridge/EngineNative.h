@@ -330,6 +330,7 @@ FLARE_API int32_t FLARE_CALL flare_nav_set_destination(FLARE_Session session, FL
 FLARE_API int32_t FLARE_CALL flare_nav_stop_agent(FLARE_Session session, FLARE_Entity entity) FLARE_NOEXCEPT;
 FLARE_API int32_t FLARE_CALL flare_nav_remaining_distance(FLARE_Session session, FLARE_Entity entity, float* out_meters) FLARE_NOEXCEPT;
 FLARE_API int32_t FLARE_CALL flare_nav_agent_status(FLARE_Session session, FLARE_Entity entity, int32_t* out_status) FLARE_NOEXCEPT;
+FLARE_API int32_t FLARE_CALL flare_session_set_temporal_upscaling(FLARE_Session session, int32_t enabled_override, float render_scale) FLARE_NOEXCEPT;
 
 #ifdef __cplusplus
 }

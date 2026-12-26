@@ -1114,12 +1114,15 @@ Result CommandContext::ConfigurePostProcess(const PostProcessSettings& settings,
                 ||value.x<0||value.x>65504||value.y<0||value.y>65504||value.z<0||value.z>65504)
                 return Fail(Error::InvalidArgument);
     }
-    if(settings.taa&&(!IsFinite(settings.taaCurrentClipFromWorld)||!IsFinite(settings.taaPreviousClipFromWorld)
+    if((settings.taa||settings.taau)&&(!IsFinite(settings.taaCurrentClipFromWorld)||!IsFinite(settings.taaPreviousClipFromWorld)
         ||!IsFinite(settings.taaStaticBlend)||settings.taaStaticBlend<0||settings.taaStaticBlend>1
         ||!IsFinite(settings.taaDynamicBlend)||settings.taaDynamicBlend<0||settings.taaDynamicBlend>1
         ||!IsFinite(settings.taaDepthThreshold)||settings.taaDepthThreshold<=0||settings.taaDepthThreshold>1
         ||!IsFinite(settings.taaVelocityThreshold)||settings.taaVelocityThreshold<=0||settings.taaVelocityThreshold>1
-        ||!IsFinite(settings.taaSharpen)||settings.taaSharpen<0||settings.taaSharpen>2))return Fail(Error::InvalidArgument);
+        ||!IsFinite(settings.taaSharpen)||settings.taaSharpen<0||settings.taaSharpen>2
+        ||!IsFinite(settings.renderScale)||settings.renderScale<0.5f||settings.renderScale>1.0f
+        ||!IsFinite(settings.taaJitterX)||std::abs(settings.taaJitterX)>1.0f
+        ||!IsFinite(settings.taaJitterY)||std::abs(settings.taaJitterY)>1.0f))return Fail(Error::InvalidArgument);
     const PipelineHandle handles[]{pipelines.extract,pipelines.blur,pipelines.toneMap,pipelines.fxaa,pipelines.overlay};
     const PipelineKind kinds[]{PipelineKind::BloomExtract,PipelineKind::BloomBlur,PipelineKind::ToneMap,PipelineKind::Fxaa,PipelineKind::UiOverlay};
     std::array<std::shared_ptr<PipelineEntry>,5> entries;
@@ -1191,6 +1194,12 @@ Result CommandContext::DrawShadow(const DrawIndexed& draw)
     mesh.vertexView={vertex->resource->GetGPUVirtualAddress(),vertex->bytes,vertex->stride};
     mesh.indexView={index->resource->GetGPUVirtualAddress(),index->bytes,index->stride==2?DXGI_FORMAT_R16_UINT:DXGI_FORMAT_R32_UINT};mesh.indexCount=index->count;
     if(coverage){mesh.texture=coverage->native.resource;mesh.textureViews=coverage->native.views;impl_->leases.push_back(coverage);}
+    if(draw.metallicRoughnessTexture)
+    {
+        auto mr=device->textures.Get(draw.metallicRoughnessTexture,device->id);
+        if(mr&&device->Ready(*mr)&&!mr->target&&!mr->native.cube&&mr->native.arrayLayers==1&&mr->native.views)
+        {mesh.pbrTextures[1]=mr->native;impl_->leases.push_back(mr);}
+    }
     impl_->shadowMaterials.push_back(draw);
     impl_->shadowGeometry.push_back(std::move(mesh));impl_->shadowWorlds.push_back(world);
     impl_->shadowPalettes.push_back(draw.skinPalette);impl_->shadowJointCounts.push_back(draw.skinJointCount);
@@ -1346,7 +1355,7 @@ Result CommandContext::DrawInstanced(const DrawIndexed& draw,std::span<const Ins
     }
     const D3D12MeshDraw native{&mesh,draw.world,draw.tint,draw.textureIsData,draw.unlit,draw.pbr,instances,nullptr,draw.impostorView,draw.impostorNext,draw.impostorBlend,
         draw.hasPreviousWorld,draw.previousWorld,pipeline->mesh.prepared->program->source.compressedVertex,false,draw.look,
-        draw.skinPalette,draw.skinJointOffset,draw.skinJointCount,draw.alphaMode,draw.alphaCutoff};
+        draw.skinPalette,draw.skinJointOffset,draw.skinJointCount,draw.previousSkinPalette,draw.alphaMode,draw.alphaCutoff};
     if(!ValidateD3D12MeshDraws(pipeline->mesh,std::span(&native,1),draw.viewProjection,device->text))return Fail(Error::InvalidArgument);
     auto source=std::to_string(texture->native.views->Cpu(draw.textureIsData?1:0).ptr)+":";
     if(pbr)source+=std::to_string(normal->native.views->Cpu(1).ptr)+":"+std::to_string(mr->native.views->Cpu(1).ptr)+":";
@@ -1450,9 +1459,10 @@ Result Device::Submit(CommandContext& commands,CompletionToken& token,Image* cap
     for(size_t i=0;i<c.draws.size();++i)
     {const auto& draw=c.draws[i];draws.push_back({&c.geometry[i],draw.world,draw.tint,draw.textureIsData,draw.unlit,draw.pbr,c.instances[i],&c.drawPipelines[i]->mesh,draw.impostorView,draw.impostorNext,draw.impostorBlend,
         draw.hasPreviousWorld,draw.previousWorld,c.drawPipelines[i]->mesh.prepared->program->source.compressedVertex,draw.outline,
-        draw.look,draw.skinPalette,draw.skinJointOffset,draw.skinJointCount,draw.alphaMode,draw.alphaCutoff});
+        draw.look,draw.skinPalette,draw.skinJointOffset,draw.skinJointCount,draw.previousSkinPalette,draw.alphaMode,draw.alphaCutoff});
         draws.back().layers=draw.layers.constants;
         draws.back().userParams=draw.userParams;
+        draws.back().castsShadow=draw.castsShadow;
         draws.back().worldBounds=draw.worldBounds;draws.back().hasWorldBounds=draw.hasWorldBounds;draws.back().geometryClusters=draw.geometryClusters;
         if(c.forward&&c.forward->shading.enabled)
         {
@@ -1464,6 +1474,30 @@ Result Device::Submit(CommandContext& commands,CompletionToken& token,Image* cap
     }
     // G06.08：批处理对象必须活到 RenderD3D12Frame 返回；这里只做本地借用。
     D3D12FrameContent content;content.viewProjection=c.viewProjection;content.meshes=draws;content.opaqueDrawCount=c.transparentPass?c.opaqueDrawCount:draws.size();content.sourceFrame=c.sourceFrame;content.cacheOpaqueBindings=c.cacheOpaqueBindings;
+    if(c.post&&(c.post->taa||c.post->taau))
+    {
+        content.unjitteredViewProjection=c.post->taaCurrentClipFromWorld;
+        content.previousUnjitteredViewProjection=c.post->taaPreviousClipFromWorld;
+        content.motionValid=c.post->taaHistoryValid;
+    }
+    else if(c.forward&&c.forward->rayTracing.Active())
+    {
+        content.unjitteredViewProjection=c.viewProjection;
+        content.previousUnjitteredViewProjection=c.forward->rayTracing.previousClipFromWorld;
+        content.motionValid=c.forward->rayTracing.historyValid;
+    }
+    else if(c.forward&&c.forward->indoor.Enabled())
+    {
+        content.unjitteredViewProjection=c.viewProjection;
+        content.previousUnjitteredViewProjection=c.forward->indoor.previousClipFromWorld;
+        content.motionValid=c.forward->indoor.historyValid;
+    }
+    else
+    {
+        content.unjitteredViewProjection=c.viewProjection;
+        content.previousUnjitteredViewProjection=c.viewProjection;
+        content.motionValid=false;
+    }
     content.surfaceTime=c.surfaceTime;
     content.depthNormals=c.depthNormals?&*c.depthNormals:nullptr;
     content.screenSpaceOcclusion=c.screenSpaceOcclusion?&*c.screenSpaceOcclusion:nullptr;
@@ -1593,10 +1627,13 @@ Result Device::Submit(CommandContext& commands,CompletionToken& token,Image* cap
     static_assert(MaximumSceneTextureDimension==D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION);
     const UINT outputWidth=c.composition?c.composition->scene.width:c.guiScene?c.guiScene->native.width:p.width;
     const UINT outputHeight=c.composition?c.composition->scene.height:c.guiScene?c.guiScene->native.height:p.height;
-    const UINT sceneScale=SceneRasterScale(c.post&&c.post->supersample4x,outputWidth,outputHeight);
+    const auto rasterDims=ComputeSceneRasterDimensions(
+        c.post&&c.post->supersample4x,c.post&&c.post->taau,
+        c.post?c.post->renderScale:1.0f,outputWidth,outputHeight);
+    const UINT sceneScale=SceneRasterScale(c.post&&c.post->supersample4x&&!(c.post&&c.post->taau),outputWidth,outputHeight);
     content.post=c.post?&*c.post:nullptr;
     std::optional<PostProcessSettings> nativeSampling;
-    if(c.post&&c.post->supersample4x&&sceneScale==1)
+    if(c.post&&c.post->supersample4x&&!c.post->taau&&sceneScale==1)
     {
         nativeSampling=*c.post;
         nativeSampling->supersample4x=false;
@@ -1647,7 +1684,7 @@ Result Device::Submit(CommandContext& commands,CompletionToken& token,Image* cap
     if(capture&&!prepareCapture(DXGI_FORMAT_R8G8B8A8_UNORM,captureW,captureH,readback,copying,bytes))return Fail(Error::BackendFailure);
     if(hdrCapture&&!prepareCapture(DXGI_FORMAT_R16G16B16A16_FLOAT,p.width,p.height,hdrReadback,hdrCopying,hdrBytes))return Fail(Error::BackendFailure);
     if(shadowCapture&&!prepareCapture(DXGI_FORMAT_R32_TYPELESS,c.shadow->resolution,c.shadow->resolution,shadowReadback,shadowCopying,shadowBytes,c.shadow->cascadeCount?c.shadow->cascadeCount:1))return Fail(Error::BackendFailure);
-    const UINT sceneWidth=outputWidth*sceneScale,sceneHeight=outputHeight*sceneScale;
+    const UINT sceneWidth=rasterDims.width,sceneHeight=rasterDims.height;
     if(sceneDepthCapture)
     {
         if(!c.forward||!prepareCapture(DXGI_FORMAT_R32_TYPELESS,sceneWidth,sceneHeight,sceneDepthReadback,sceneDepthCopying,sceneDepthBytes))return Fail(Error::InvalidArgument);

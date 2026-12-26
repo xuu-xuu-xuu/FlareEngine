@@ -312,10 +312,22 @@ float4 PSMain(PixelInput input,bool frontFace:SV_IsFrontFace):SV_TARGET
             lit+=color*(1.0-metal)*(wrapFill+backScatter*0.85)*translucency*frameRadiance.rgb*visibility;
         }
     }
+    bool useRtDirectLocal=false;
+#ifdef SE_SHADING_EXTENSIONS
+    useRtDirectLocal=(!blended&&probeSpacing.w>0.5);
+    if(useRtDirectLocal)
+    {
+        float3 rtDiff,rtSpec;
+        SampleRtDirectLighting(input.position.xy,rtDiff,rtSpec);
+        float dielectricScale=abs(specularLevel-0.5)>1e-5?(2.0*saturate(specularLevel)):1.0;
+        float3 specTint=lerp(dielectricScale.xxx,max(color,0.02),metal);
+        lit+=rtDiff*color*(1.0-metal)+rtSpec*specTint;
+    }
+#endif
 #ifdef SE_CLUSTERED
     uint cluster=PixelCluster(input.position.xy,input.worldPosition);
     bool useGlobal=clusterCounters[6]!=0&&clusterModes.y<.5;
-    if(!useGlobal)
+    if(!useRtDirectLocal&&!useGlobal)
     {
         uint2 range=clusterRanges[cluster];uint count=clusterModes.y>.5?(uint)clusterParameters.z:range.y;
         [loop]for(uint item=0;item<count;++item)
@@ -331,13 +343,16 @@ float4 PSMain(PixelInput input,bool frontFace:SV_IsFrontFace):SV_TARGET
     }
     else
 #endif
-    [loop] for(uint index=0;index<(uint)framePointCount.x;++index)
+    if(!useRtDirectLocal)
     {
-        float3 delta=pointPositionRadius[index].xyz-input.worldPosition;float squared=dot(delta,delta);
-        float radius=pointPositionRadius[index].w;
-        float ratio=squared/(radius*radius),window=saturate(1-ratio*ratio);
-        float attenuation=window*window/max(squared,0.0025);
-        lit+=SURFACE_DIRECT(UnitVector(delta,n))*pointRadiance[index].rgb*attenuation;
+        [loop] for(uint index=0;index<(uint)framePointCount.x;++index)
+        {
+            float3 delta=pointPositionRadius[index].xyz-input.worldPosition;float squared=dot(delta,delta);
+            float radius=pointPositionRadius[index].w;
+            float ratio=squared/(radius*radius),window=saturate(1-ratio*ratio);
+            float attenuation=window*window/max(squared,0.0025);
+            lit+=SURFACE_DIRECT(UnitVector(delta,n))*pointRadiance[index].rgb*attenuation;
+        }
     }
 #ifdef SE_ENVIRONMENT
 #ifdef SE_SHADING_EXTENSIONS
@@ -347,14 +362,43 @@ float4 PSMain(PixelInput input,bool frontFace:SV_IsFrontFace):SV_TARGET
 #endif
 #endif
 #ifdef SE_SHADING_EXTENSIONS
-    [loop]for(uint localIndex=0;localIndex<(uint)localLightInfo.x;++localIndex)
+#ifndef SE_USER_SURFACE
+    if(blended)
     {
-        float3 toLight;
-        float attenuation=LocalLightAttenuation(localIndex,input.worldPosition,receiverPlane,materialOptions.w!=0,toLight);
-        lit+=SURFACE_DIRECT(toLight)*localRadianceSpot[localIndex].rgb*attenuation;
+        float fragDistT=max(1e-3,length(cameraPosition.xyz-input.worldPosition));
+        float3 rtTransRgb=0.0;bool rtTransHit=false;
+        if(SampleRtTransparentReflection(input.position.xy,fragDistT,rtTransRgb,rtTransHit)&&rtTransHit)
+        {
+            float nvT=saturate(dot(n,v));
+            float dielectricF0T=abs(specularLevel-0.5)>1e-5?(0.08*saturate(specularLevel)):0.04;
+            float3 f0T=lerp(dielectricF0T.xxx,color,metal);
+            float3 fresnelT=f0T+(1.0-f0T)*pow(1.0-nvT,5.0);
+            float3 envBaseT=0.0;
+#ifdef SE_ENVIRONMENT
+            float2 abT=brdfMap.SampleLevel(environmentSampler,float2(nvT,rough),0).rg;
+            fresnelT=f0T*abT.x+abT.y;
+            envBaseT=specularMap.SampleLevel(environmentSampler,EnvironmentDirection(reflect(-v,n)),rough*environmentParameters.w).rgb*environmentParameters.x;
+#endif
+            float roughFadeT=1.0-smoothstep(0.78*0.75,0.78,rough);
+            float alphaComp=1.0;
+#ifdef SE_MATERIAL_SURFACE
+            alphaComp=1.0/max(coverageAlpha,0.18);
+#endif
+            lit+=max(rtTransRgb-envBaseT*roughFadeT,0.0)*fresnelT*alphaComp;
+        }
     }
-    lit+=RectangleLighting(color,metal,rough,input.worldPosition,n,geometricNormal,v,input.tangent.xyz,
-        input.tangent.w*materialParameters.w,logicalFront?1:-1,input.uv,materialUvDx,materialUvDy,surfaceCurvature);
+#endif
+    if(!useRtDirectLocal)
+    {
+        [loop]for(uint localIndex=0;localIndex<(uint)localLightInfo.x;++localIndex)
+        {
+            float3 toLight;
+            float attenuation=LocalLightAttenuation(localIndex,input.worldPosition,receiverPlane,materialOptions.w!=0,toLight);
+            lit+=SURFACE_DIRECT(toLight)*localRadianceSpot[localIndex].rgb*attenuation;
+        }
+        lit+=RectangleLighting(color,metal,rough,input.worldPosition,n,geometricNormal,v,input.tangent.xyz,
+            input.tangent.w*materialParameters.w,logicalFront?1:-1,input.uv,materialUvDx,materialUvDy,surfaceCurvature);
+    }
 #endif
 #ifdef SE_USER_SURFACE
 #if FLARE_SHADING_MODE == 1

@@ -5,11 +5,14 @@
 ## 后处理一帧数据流
 
 ```text
-线性 HDR SceneColor (RGBA16F) + SceneDepth (D32)
+线性 HDR SceneColor (RGBA16F) + SceneDepth (D32) + DepthNormals.Velocity (RG16F 逐物体精确运动向量)
    │
-   ├─ [可选] 4× SSAA (render.supersample4x)：2×2 超采样内部渲染目标，输出前下采样锐化抗锯齿
+   ├─ [可选] 纯 SM 6.5 时域超分 TAAU (render.taau, render.renderScale = 0.50..1.00)：
+   │    16 相位 Halton 子像素抖动低分辨率渲染 ──▶ 3×3 最近深度速度膨胀 + Catmull-Rom 历史 + FP32 YCoCg 方差椭球裁剪 + RCAS ──▶ 全分辨率 HDR + SV_Depth
    │
-   ├─ [可选] D3D12Taa：Halton 8 相位抖动 → RecordVelocity() → Resolve()（历史邻域夹取）
+   ├─ [可选] 4× SSAA (render.supersample4x)：2×2 超采样内部渲染目标，输出前下采样锐化抗锯齿（启用 TAAU 时自动让位）
+   │
+   ├─ [可选] D3D12Taa：Halton 8 相位抖动 → 优先零重绘直连 DepthNormals.Velocity → Resolve()（历史邻域夹取）
    │
    ├─ [可选] D3D12Exposure：256 桶 log2 亮度直方图 → 60%~80% 分位目标 → 亮/暗速适应 (1×1 曝光)
    │
@@ -39,22 +42,34 @@ GPU 路径由 [`D3D12Exposure`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/
 | `brightAdaptation` / `darkAdaptation` | `3.0/s` / `1.0/s` | 进亮处快适应、进暗处慢适应的双速指数趋近 |
 | `minimumExposure` / `maximumExposure` / `keyValue` | `1/1024` / `64` / `0.18` | 曝光上下限与 18% 中灰基准键 |
 
-## 时间抗锯齿（TAA）
+## 逐物体运动向量、时间抗锯齿（TAA）与纯 SM 6.5 时域超分（TAAU）
+
+### 逐物体精确运动向量（`DepthNormals.Velocity`）
+
+`DepthNormals` 预通道在输出深度、世界几何法线与表面材质的同时，同步向 `RT1/RT2` 写出 `RG16_FLOAT` 逐物体去抖动屏幕空间速度 `prevUv - currUv`（天空与首帧无历史物体清除为哨兵值 `{2.0, 2.0}`）：
+- **全几何与动画路径覆盖**：同时支持标准刚体（`previousWorld`）、16B 量化压缩网格、Alpha-Mask 镂空植被、80B 骨骼蒙皮角色（绑定上一帧骨骼调色板 `previousSkinPalette` 到 `t9`）以及 `.fshader.hlsl` / `.fshader.json` 顶点动画（在 `t` 与 `t - dt` 双时刻求值顶点位移，含 Unity 风格 `_Time` / `_SinTime` / `_CosTime` 自动历史时刻覆写）。
+- **全管线共享零重绘**：当 `DepthNormals` 完整覆盖不透明几何时，`D3D12Taa`、`TAAU`、硬件光追可见性 / 间接光重投影、`ReSTIR DI` 时域复用与 `SENN4` 神经重建 `c14` 运动特征直接共享该速度图，自动跳过传统 `D3D12Taa::RecordVelocity()` 的二次几何重绘。
+
+### 时间抗锯齿（TAA）
 
 TAA 通过子像素抖动采样在多帧间重建亚像素几何与高光细节：
 
 ```cpp
-// Source/FunctionLayer/Rendering/TemporalAA.cpp#L24
-// 8 帧循环的 Halton(2, 3) 低差异子像素抖动，范围 [-0.5, +0.5] 像素
-TaaJitter HaltonJitter(std::uint32_t frameIndex)
-{
-    const auto phase = frameIndex % 8u;
-    return {Halton(phase + 1u, 2u) - 0.5f, Halton(phase + 1u, 3u) - 0.5f};
-}
+// Source/FunctionLayer/Rendering/TemporalAA.cpp
+// 8 帧（TAA）或 16 帧（TAAU）循环的 Halton(2, 3) 低差异子像素抖动，范围 [-0.5, +0.5] 渲染像素
+TaaJitter HaltonJitter(std::uint32_t frameIndex, std::uint32_t phaseCount = 8u);
 ```
 
-- **投影抖动与速度场**：[`HaltonJitter()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/FunctionLayer/Rendering/TemporalAA.cpp#L24) 生成抖动并由 [`ApplyProjectionJitter()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/FunctionLayer/Rendering/TemporalAA.cpp#L29) 偏移投影矩阵；D3D12 后端先通过 [`D3D12Taa::RecordVelocity()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/PlatformLayer/Graphics/D3D12/D3D12Taa.cpp#L231) 写出屏幕空间速度缓冲。
-- **重投影与邻域夹取**：[`D3D12Taa::Resolve()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/PlatformLayer/Graphics/D3D12/D3D12Taa.cpp#L265)（CPU 对照见 [`ResolveTaa()`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/FunctionLayer/Rendering/TemporalAA.cpp#L85)）按速度重投影历史颜色，并以当前帧 3×3 邻域色彩范围夹取历史值，有效抑制运动物体拖影（Ghosting），并按 `taaStaticBlend`（默认 `0.1`）与 `taaDynamicBlend`（默认 `0.2`）自适应混合。
+- **投影抖动与速度场**：`HaltonJitter()` 生成抖动并由 `ApplyProjectionJitter()` 偏移投影矩阵；D3D12 后端优先零开销复用 `DepthNormals.Velocity`，仅在未运行完整预通道时回退 `D3D12Taa::RecordVelocity()`。
+- **重投影与邻域夹取**：`D3D12Taa::Resolve()`（CPU 对照见 `ResolveTaa()`）按速度重投影历史颜色，并以当前帧 3×3 邻域色彩范围夹取历史值，有效抑制运动物体拖影（Ghosting），并按 `taaStaticBlend`（默认 `0.1`）与 `taaDynamicBlend`（默认 `0.2`）自适应混合。
+
+### 纯 SM 6.5 时域超分辨率（`TAAU`，`50%–100%` 渲染缩放）
+
+开启 `render.taau` 并设置 `render.renderScale`（范围 `0.50..1.00`，默认质量档 `0.75`，即约 `56%` 像素开销重建 `100%` 原生输出分辨率）后，引擎启用零外部 DLL 的纯 HLSL 时域超分管线（`Resources/Shaders/TaauResolve.hlsl` 与 `D3D12SceneCoverage.cpp`，构建期由 `ShaderBuilder taau` 预编译为带源码 SHA-256 校验的双架构二进制包 `TaauResolve.hlsl.sebin` / 格式 `SETA1`，同时内嵌 SM 6.5 原生 FP16 DXIL 与 SM 5.1 兼容字节码，终端玩家机器零 `dxcompiler.dll` 依赖、零首帧编译卡顿）：
+- **16 相位缩放对齐抖动与自动负 MIP 偏移**：按内部低分辨率目标尺寸缩放 16 相位 Halton(2, 3) 投影抖动，并在主渲染采样器自动注入负纹理 MIP 偏移 `clamp(log2(renderScale) - 0.35, -1.5, 0.0)`，在 `50%–75%` 渲染缩放下完整保留原生全分辨率贴图高频纹理。
+- **3×3 最近深度速度膨胀、`12×12` 共享内存预载与 5-Tap Catmull-Rom 历史重采样**：通过 `12×12`（`2.25 KiB`）`groupshared` 线程组协作预载将每线程全局纹理读取压降 `8×`，在低分辨率深度上做 3×3 前景最近深度膨胀（消除运动物体边缘亚像素剪影拖尾），再用防振铃 5-tap Catmull-Rom 双三次核采样全分辨率历史缓冲。
+- **子像素抖动对齐上采样 + FP32 向心 YCoCg 方差裁剪 + RCAS 锐化**：按当前输出像素到低分辨率抖动采样中心的真实欧氏偏移计算 Blackman-Harris 空间权重与 HDR Karis 亮度压制权重；在完整 FP32 精度下统计 3×3 YCoCg 一阶/二阶矩并执行指向邻域质心的射线裁剪（`ClipYCoCgTowardsCenter`，消除对角偏色与 `>= 256` 超亮 HDR 平方溢出），配合静止亚像素细线防闪烁保护、命中置信度（`history.a`）快速收敛、自抗振铃 RCAS 锐化（`taauSharpen`，默认 `0.35`）与全分辨率 `D32_FLOAT` `SV_Depth` 深度同步（确保下游景深 DOF 对焦精准）。
+- **多端统一接入**：同时支持编辑器 **渲染设置 (`Render Settings`)** 检视面板、独立游戏玩家画质配置（`sampling = "taau"`）以及 C# 脚本 `F_Graphics.SetTemporalUpscaling(enabled, renderScale)` 运行时零重启热切换。
 
 ## 色调映射与颜色分级（3D LUT）
 

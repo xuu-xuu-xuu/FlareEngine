@@ -72,7 +72,7 @@ FlareEditor-<Name>/
 | 脚本 | 源码位置 | 职责与关键实现 |
 | --- | --- | --- |
 | `Import-MsvcEnvironment.ps1` | [`Import-MsvcEnvironment.ps1#L3`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Scripts/Import-MsvcEnvironment.ps1#L3) | 通过 `vswhere.exe` 定位 VS 2022 并运行 `VsDevCmd.bat -arch=amd64`，以 UTF-16 Base64 传回全部环境变量，避免控制台代码页破坏中文路径或含等号/换行的变量值 |
-| `Copy-RendererResources.ps1` | [`Copy-RendererResources.ps1#L1`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/a71c1cb/Scripts/Copy-RendererResources.ps1#L1) | 校验并复制着色器源码/预编译 `.sebin`、`checker.png`、BRDF/LTC/Sheen/Skin 查表纹理、`rt-reconstruction.senn` 光追神经重建权重与默认环境贴图 `soft.seenv` |
+| `Copy-RendererResources.ps1` | [`Copy-RendererResources.ps1#L1`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/a71c1cb/Scripts/Copy-RendererResources.ps1#L1) | 强校验并复制着色器源码与预编译 `.sebin`（含 `RayTracing.hlsl.sebin`、`RayTracingNeural.hlsl.sebin` 及 `SETA1` 双架构时域超分包 `TaauResolve.hlsl.sebin`）、`checker.png`、BRDF/LTC/Sheen/Skin 查表纹理、`rt-reconstruction.senn` 光追神经重建权重与默认环境贴图 `soft.seenv` |
 | `Build-EditorInstaller.ps1` | [`Build-EditorInstaller.ps1#L1`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/0b4f2a3/Scripts/Build-EditorInstaller.ps1#L1) | 将便携编辑器包与原生 `FlareInstaller.exe` 封包为单文件 Windows 安装程序（可选同步生成便携 ZIP 与 `SHA256SUMS.txt`），并执行静默安装、启动冒烟与静默卸载全链路自检 |
 | `Generate-FlareBranding.ps1` | [`Generate-FlareBranding.ps1#L1`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Scripts/Generate-FlareBranding.ps1#L1) | 从 `Resources/Branding/FlareMark.png` 生成包含 16..256 九种尺寸的 Windows 多帧 `.ico` 图标资源 |
 | `Start-Editor.ps1` | [`Start-Editor.ps1#L1`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Scripts/Start-Editor.ps1#L1) | 源码工作区按 `-Configuration Debug|Release` 启动 `FlareEditor.exe`，转交 `-Project`、`-Language`、`-SafeMode`；便携包根目录有同参数独立版本 |

@@ -80,6 +80,28 @@ struct D3D12RayTracingTargets
     Microsoft::WRL::ComPtr<ID3D12Resource> radianceCache; // 65536 * 16B = 1 MiB L2-resident world-space hash cache
     std::shared_ptr<D3D12RayTracingNeuralTargets> neural;
 
+    // 阶段 ③：水面与透明玻璃混合 DXR 反射目标（单张 32-bit R10G10B10A2 紧凑法线+粗糙度预绘，仅在透明反射激活时懒分配）
+    Microsoft::WRL::ComPtr<ID3D12Resource> transDepth;
+    Microsoft::WRL::ComPtr<ID3D12Resource> transNormal;
+    Microsoft::WRL::ComPtr<ID3D12Resource> transparentReflection;
+    std::shared_ptr<D3D12DescriptorRange> transDsv;
+    std::shared_ptr<D3D12DescriptorRange> transRtv;
+    std::shared_ptr<D3D12DescriptorRange> transGraphicsSrv;
+    UINT64 transAllocatedBytes = 0;
+
+    // 阶段 ④：ReSTIR DI 多局部光硬件直接光软阴影目标（双缓冲 RG32_UINT 蓄水池 + 双帧棋盘格采样）
+    Microsoft::WRL::ComPtr<ID3D12Resource> directDiffuse;
+    Microsoft::WRL::ComPtr<ID3D12Resource> directSpecular;
+    std::shared_ptr<D3D12DescriptorRange> directGraphicsSrvs;
+    Microsoft::WRL::ComPtr<ID3D12Resource> diReservoir;
+    Microsoft::WRL::ComPtr<ID3D12Resource> diReservoirTemp;
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> diDiffHistory;
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> diSpecHistory;
+    UINT diHistoryIndex = 0;
+    bool diLastRawMode = false;
+    UINT64 diFrames = 0, diLastSubmission = 0, diSceneToken = 0;
+    UINT64 restirDiAllocatedBytes = 0;
+
     UINT width = 0, height = 0, visWidth = 0, visHeight = 0, visRawWidth = 0, halfWidth = 0, halfHeight = 0;
     UINT visScale = 1;
     UINT visHistoryIndex = 0, indirectHistoryIndex = 0;
@@ -96,13 +118,22 @@ struct D3D12RayTracingSystem;
 struct D3D12RayTracingFrame
 {
     std::shared_ptr<D3D12RayTracingTargets> targets;
+    std::shared_ptr<D3D12RayTracingNeuralTargets> neuralLease;
+    std::shared_ptr<D3D12DescriptorRange> transDsvLease;
+    std::shared_ptr<D3D12DescriptorRange> transRtvLease;
+    std::shared_ptr<D3D12DescriptorRange> transGraphicsSrvLease;
+    std::shared_ptr<D3D12DescriptorRange> directGraphicsSrvsLease;
     D3D12UploadSlice constants;
     D3D12UploadSlice tlasInstancesUpload;
     D3D12UploadSlice surfaceInstancesUpload;
+    D3D12UploadSlice polymorphicLightsUpload;
+    UINT polymorphicLightCount = 0;
     bool valid = false;
     bool visibilityValid = false;
     bool aoValid = false;
     bool shadowsValid = false;
+    bool restirDiValid = false;
+    bool transparentReflectionsValid = false;
     bool allShadowCastersTraced = false;
     bool indirectValid = false;
     bool reflectionsValid = false;
@@ -119,6 +150,9 @@ bool WriteD3D12RayTracingShaders(const std::filesystem::path& sourcePath,
 bool ValidD3D12RayTracingSettings(const flare::rhi::RayTracingSettings& settings);
 
 D3D12_CPU_DESCRIPTOR_HANDLE GetD3D12RayTracingVisibilityView(const D3D12FrameContext& frame);
+D3D12_CPU_DESCRIPTOR_HANDLE GetD3D12RayTracingTransparentReflectionView(const D3D12FrameContext& frame);
+D3D12_CPU_DESCRIPTOR_HANDLE GetD3D12RayTracingDirectDiffuseView(const D3D12FrameContext& frame);
+D3D12_CPU_DESCRIPTOR_HANDLE GetD3D12RayTracingDirectSpecularView(const D3D12FrameContext& frame);
 
 void SyncD3D12RayTracingScreenFallback(D3D12FrameContext& frame);
 
@@ -176,3 +210,7 @@ bool RecordD3D12RayTracingPostOpaque(D3D12Presentation& presentation, D3D12Frame
     const D3D12FrameContent& content, D3D12StateRecording& states,
     ID3D12Resource& rasterColor, D3D12_CPU_DESCRIPTOR_HANDLE rtv,
     UINT width, UINT height, const Localization& text);
+
+bool RecordD3D12RayTracingPreTransparent(D3D12Presentation& presentation, D3D12FrameContext& frame,
+    const D3D12FrameContent& content, ID3D12Resource& rasterColor, ID3D12Resource& rasterDepth,
+    UINT width, UINT height, D3D12StateRecording& states, const Localization& text);

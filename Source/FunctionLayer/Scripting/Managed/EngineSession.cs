@@ -174,6 +174,9 @@ public sealed unsafe partial class EngineSession : IDisposable
     /// <summary>运行时覆盖混合硬件光线追踪开关与降噪重建模式；传 null 清除对应项并回到场景默认设置。</summary>
     public void SetRayTracing(bool? enabled=null,F_RayTracingDenoiser? denoiser=null)
         => Invoke(value=>{Check(NativeMethods.SetRayTracing(value,enabled.HasValue?(enabled.Value?1:0):-1,denoiser.HasValue?(int)denoiser.Value:-1));return 0;});
+    /// <summary>运行时覆盖 SM 6.5 时域超分辨率（TAAU）开关与内部渲染倍率（0.50..1.00）；传 null 清除对应覆盖项。</summary>
+    public void SetTemporalUpscaling(bool? enabled=null,float? renderScale=null)
+        => Invoke(value=>{Check(NativeMethods.SetTemporalUpscaling(value,enabled.HasValue?(enabled.Value?1:0):-1,renderScale??-1f));return 0;});
     // W07：程序化天空覆盖；null 清除。颜色为显示线性 0..1，太阳方向仍来自场景方向光。
     public void SetSky(SkyState? state)
     {

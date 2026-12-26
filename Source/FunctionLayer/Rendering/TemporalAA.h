@@ -14,6 +14,8 @@ struct TaaJitter
 };
 // Halton(2,3) 8 相位；帧号每 8 帧循环，frame 0 的 x 为 0。
 TaaJitter HaltonJitter(std::uint32_t frameIndex);
+std::uint32_t TemporalJitterPhaseCount(float renderScale) noexcept;
+TaaJitter HaltonJitter(std::uint32_t frameIndex,std::uint32_t phaseCount) noexcept;
 // 把像素抖动加到裁剪矩阵：clip.x += 2*x/width*clip.w，clip.y += 2*y/height*clip.w。
 Mat4 ApplyProjectionJitter(Mat4 clipFromWorld,TaaJitter jitter,std::uint32_t width,std::uint32_t height);
 struct TaaVelocity

@@ -6,39 +6,40 @@
 
 ```text
 1. PrepareD3D12RayTracing()（帧录制前）
-   ├─ 收集不透明网格 + 阴影投射物（含镜头外物体）
-   ├─ 静态网格按几何缓冲身份查常驻 GPU BLAS 缓存（blasCacheHits / blasBuilds）
-   ├─ 构建每帧槽 TLAS（≤ 4,096 实例）+ 唯一网格几何/反照率表（≤ 64 种网格）
-   ├─ 4× SSAA 下自动按 visScale 解耦可见性与间接光分辨率，大幅降低追踪与显存开销
-   └─ 上传 D3D12RayTracingConstants (1312 B) 与 D3D12RayTracingInstanceData (144 B/实例)
+   ├─ 收集不透明网格、Mask 镂空材质、80B 动态骨骼蒙皮与阴影投射物（含镜头外物体）
+   ├─ 16B 压缩顶点执行一次性 GPU 解压并常驻静态 BLAS；80B 骨骼蒙皮逐帧 GPU 预变换并原地 PERFORM_UPDATE 动态 BLAS
+   ├─ 构建每帧槽 TLAS（≤ 4,096 实例，InstanceMask 区分 0x03 投射阴影与 0x01 castsShadow=false 仅可见）
+   ├─ 增量维护 512 槽唯一网格几何 / 反照率 / 金属粗糙度描述符表（space1..4）+ 多态局部光缓冲（≤ 4,096 盏 Point/Spot/Rectangle）
+   ├─ 4× SSAA 下自动按 visScale 解耦可见性、ReSTIR DI 与间接光分辨率，大幅降低追踪与显存开销
+   └─ 上传 D3D12RayTracingConstants 与 D3D12RayTracingInstanceData
           │
           ▼
-2. DepthNormals Prepass（全分辨率 D32 深度 + RG16F 法线 + RGBA16F 材质）
+2. DepthNormals Prepass（D32 深度 + RG16F 法线 + RGBA16F 材质 + RG16F 逐物体精确运动向量 DepthNormals.Velocity）
           │
           ▼
-3. RecordD3D12RayTracingPreOpaque()（不透明主着色之前）
-   CSTraceVisibility（R32_UINT 压缩可见性）──▶ CSTemporalVisibility（含 penHistMax 物理半影传播）
-        ──▶ [Neural: CSVisConv0..2 + CSVisPassA (13-tap) + CSApplyVisNeural (9-tap 物理半影双趟级联)]
-            └─ 或回退 3 趟 CSATrousVisibility (SVGF)
-   └─ 输出全分辨率 RG16_FLOAT（x=RTAO, y=太阳软阴影）挂载到 t13
-   └─ 仅开其一时，SyncD3D12RayTracingScreenFallback() 保留另一通道的屏幕空间 GTAO/接触阴影
+3. RecordD3D12RayTracingPreOpaque()（不透明主着色之前，全部 RayQuery 原生支持 Mask Alpha-Cutout 候选镂空检测）
+   ├─ 可见性：CSTraceVisibility ──▶ CSTemporalVisibility ──▶ [SENN4 神经双趟级联 / 3 趟 SVGF] ──▶ t13 (x=RTAO, y=太阳软阴影)
+   └─ 多态局部光 ReSTIR DI（存在局部光且开启 render.rtRestirDi 时）：
+      CSRestirDiTemporal（双帧棋盘格 50% 活跃像素追踪 + ≤6 光源零方差全枚举 / >6 光源分层无偏 RIS + 初始阴影验证位 + 双缓冲 64-bit RG32_UINT 紧凑蓄水池时域复用）
+        ──▶ CSRestirDiSpatial（活跃棋盘格 2 邻域黄金角对偶无偏 Pairwise-MIS 空间复用 + 已验证初始光线跳过二次阴影追踪）
+        ──▶ CSRestirDiDenoise（非活跃像素 4 邻域对偶重建 + diSpecHistory.w 11-bit 无损打包几何/方差元数据 + 9-Tap 各向同性保边滤波）
+        ──▶ 输出 R11G11B10_FLOAT t33 (rtDirectDiffuseMap) 与 t34 (rtDirectSpecularMap)
           │
           ▼
-4. Opaque Forward Shading（读取 t13 直接应用 RTAO 与 RT 太阳阴影）
+4. Opaque Forward Shading（读取 t13 应用 RTAO / 太阳软阴影，读取 t33 / t34 应用 ReSTIR DI 多局部光直接漫反射与高光）
           │
           ▼
 5. RecordD3D12RayTracingPostOpaque()（不透明绘制后、Transparent 之前）
-   CSTraceIndirect（GGX VNDF + RTGI + RIS 局部光阴影 + 65536 槽世界空间辐射缓存）
-        ──▶ CSReuseIndirectGI（Pairwise-MIS 空间 ReSTIR GI + 4 邻域自归一化 GGX 镜面空间复用 RT.SpecReused）
-        ──▶ CSTemporalIndirect（虚拟反射点双路径重投影 + 可逆 Karis 高光夹紧 + 真实 1..24 histLen）
-        ──▶ [Neural: CSIndConv0..3 + CSIndPassA (13-tap) + CSApplyNeuralKernel (13-tap 物理半径双趟级联 + GGX 各向异性核 + 去遮挡宽半径助推)]
-            └─ 或回退 3 趟 CSATrousIndirect (SVGF) / Raw 直出
-        ──▶ 全屏双边升采样合成叠加回线性 HDR
+   ├─ 不透明间接光：CSTraceIndirect（GGX VNDF + RTGI + 65536 槽相机距离自适应 LOD 无自激世界空间入射辐射缓存，带开关灯瞬态快速收敛门控）
+   │    ──▶ CSReuseIndirectGI ──▶ CSTemporalIndirect ──▶ [SENN4 神经 13+13 物理半径级联 / SVGF / Raw] ──▶ 合成回线性 HDR
+   └─ 半透明玻璃与水面 DXR 反射（存在 Blend 玻璃或 .fshader.hlsl 水面且开启 render.rtReflections 时）：
+      最前层半透明单 MRT R10G10B10A2_UNORM (octN + roughness + valid) 紧凑预绘 ──▶ CSTraceTransparentReflections（visScale 解耦分辨率 + 光滑镜面确定性 / 毛玻璃对偶 GGX VNDF 反射 + .a 带符号相机距离分层防串色）
+        ──▶ 挂载 t32 (rtTransparentReflectionMap) 供 Transparent Forward 与 FlareTraceScreenReflection 双线性距离门控采样
 ```
 
 ## RayTracingSettings
 
-`flare::rhi::RayTracingSettings`（`Source/PlatformLayer/Graphics/Rhi.h`）由 `ApplyFeatureFrameData()` 从 `RenderSettingsComponent` 提取并写入 `ForwardLighting::rayTracing`，内部按 `VisibilityEnabled()` 与 `IndirectEnabled()` 拆分为前/后两个可独立开关的阶段，并支持 C# 脚本 `F_Graphics.SetRayTracing(...)` 运行时热覆盖：
+`flare::rhi::RayTracingSettings`（`Source/PlatformLayer/Graphics/Rhi.h`）由 `ApplyFeatureFrameData()` 从 `RenderSettingsComponent` 提取并写入 `ForwardLighting::rayTracing`，内部按 `VisibilityEnabled()`、`RestirDiEnabled()` 与 `IndirectEnabled()` 拆分为可独立开关的子阶段，并支持 C# 脚本 `F_Graphics.SetRayTracing(...)` 运行时热覆盖：
 
 ```cpp
 enum class RayTracingDenoiser : std::uint8_t { Raw = 0, Svgf = 1, Neural = 2 };
@@ -46,7 +47,7 @@ enum class RayTracingDenoiser : std::uint8_t { Raw = 0, Svgf = 1, Neural = 2 };
 struct RayTracingSettings
 {
     bool  enabled = false;
-    bool  shadows = true, reflections = true, ambientOcclusion = true, globalIllumination = true;
+    bool  shadows = true, restirDi = true, reflections = true, ambientOcclusion = true, globalIllumination = true;
     float shadowStrength = 1.f, reflectionStrength = 1.f, aoStrength = .85f, giStrength = 1.f;
     float aoRadius = 1.5f, maxDistance = 120.f, sunAngularRadius = .0093f, normalBias = .015f;
     float maxRoughness = .78f, historyBlendWeight = .90f;
@@ -63,9 +64,10 @@ struct RayTracingSettings
 | `render.rayTracing` | `false` | 混合硬件光线追踪总开关 |
 | `render.rtDenoiser` | `2` (`Neural`) | 空间重建模式：`0 = Raw`（原始直出调试）、`1 = SVGF`（传统 3 趟小波）、`2 = Neural`（纯 HLSL 双阶段神经重建） |
 | `render.rtShadows` / `rtShadowStrength` / `rtSunAngularRadius` | `true` / `1.0` / `0.0093 rad` | 在太阳圆盘角半径内按 R2 低差异序列抖动采样软阴影 |
+| `render.rtRestirDi` | `true` | 多态局部光源（`Point` / `Spot` / `Rectangle` 面光源，最高 4,096 盏）`ReSTIR DI` 时空重要性重采样直接软阴影与面光源高光/漫反射 |
 | `render.rtAmbientOcclusion` / `rtAoStrength` / `rtAoRadius` | `true` / `0.85` / `1.5 m` | 余弦加权半球硬件光追环境遮蔽（RTAO） |
-| `render.rtReflections` / `rtReflectionStrength` | `true` / `1.0` | GGX VNDF 重要性采样镜面与粗糙表面反射（粗糙度上限 `0.78`） |
-| `render.rtGi` / `rtGiStrength` | `true` / `1.0` | 命中点估算直接光（太阳 + RIS 局部光阴影 + 8 点光 + 天空）并结合世界空间哈希缓存实现多弹射漫反射 |
+| `render.rtReflections` / `rtReflectionStrength` | `true` / `1.0` | GGX VNDF 不透明粗糙/镜面反射（粗糙度上限 `0.78`），并自动为 `Blend` 半透明玻璃与 `.fshader.hlsl` 水面生成 `t32` 屏外硬件光追反射 |
+| `render.rtGi` / `rtGiStrength` | `true` / `1.0` | 命中点估算直接光（太阳 + 多态局部光阴影 + 天空）并结合世界空间哈希缓存实现多弹射漫反射 |
 | `render.rtMaxDistance` | `120 m` | 单条光线最大追踪距离 |
 
 ## D3D12RayTracingSystem 与纯 HLSL 神经重建 (`SENN4`)
@@ -89,11 +91,13 @@ struct RayTracingSettings
 | --- | --- |
 | `requested` / `supported` / `valid` | 是否请求启用、当前显卡是否具备 DXR 1.1、本帧光追是否有效运行 |
 | `neuralRequested` / `neuralActive` | 是否请求神经重建模式、本帧双阶段神经重建是否成功激活 |
-| `shadowsValid` / `aoValid` / `reflectionsValid` / `giValid` | 四个子通道各自的本帧有效状态 |
+| `shadowsValid` / `aoValid` / `reflectionsValid` / `giValid` | 四个主子通道各自的本帧有效状态 |
+| `restirDiValid` / `transparentReflectionsValid` | 本帧多局部光 `ReSTIR DI`（`t33/t34`）与半透明玻璃/水面光追反射（`t32`）是否激活 |
 | `fallback` (`RayTracingFallback`) | 回退原因：`None`、`UnsupportedHardware`、`MissingDepthNormals`、`IncompleteGeometry`、`EmptyAccelerationStructure`、`ShaderUnavailable`、`ResourceFailure` |
-| `traceVisMs` / `denoiseVisMs` / `traceIndirectMs` / `denoiseIndirectMs` / `compositeMs` | GPU 硬件时间戳测得的五段真实耗时（毫秒） |
-| `blasCount` / `blasBuilds` / `blasCacheHits` | 常驻 BLAS 总数、本帧新建数、缓存命中数 |
-| `tlasInstances` / `uniqueMeshes` / `unsupportedDraws` | 本帧 TLAS 实例数、唯一网格表数量与跳过的不支持绘制数 |
+| `traceVisMs` / `denoiseVisMs` / `restirDiMs` / `traceIndirectMs` / `denoiseIndirectMs` / `compositeMs` / `transReflMs` | GPU 硬件时间戳测得的各子阶段真实耗时（毫秒） |
+| `blasCount` / `blasBuilds` / `blasCacheHits` | 常驻静态 BLAS 总数、本帧新建数、缓存命中数 |
+| `skinnedBlasUpdates` / `compressedBlasDecompressions` | 本帧 80B 动态骨骼蒙皮 BLAS 原地更新数与 16B 压缩网格首次 GPU 解压数 |
+| `tlasInstances` / `uniqueMeshes` / `polymorphicLights` / `unsupportedDraws` | 本帧 TLAS 实例数、512 槽唯一网格表占用数、多态局部光源数与跳过的不支持绘制数 |
 | `accelerationBytes` / `scratchBytes` / `denoiserBytes` | 加速结构、暂存缓冲与降噪目标（含 1/8 屏神经乒乓缓冲）各自占用的显存字节数 |
 
 ::: tip 排障与无损回退入口

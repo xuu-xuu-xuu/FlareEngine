@@ -54,7 +54,7 @@ D3D12PipelineCache::D3D12PipelineCache(ID3D12Device& device):impl_(std::make_uni
     // W06：逐绘制常量新增外观覆盖/蒙皮槽（PbrDrawConstants 288→320），旧库条目不再兼容，提升到 v4。
     // W03：根签名扩到 5 个参数（t8 调色板）、v3 顶点布局、31 号绑定布局与 Skinning.hlsli 进入
     // 着色器依赖；旧 v4 库条目的键与本版本不同，提升到 v5 直接作废旧库。
-    static constexpr const char* libraryVersion="v6";
+    static constexpr const char* libraryVersion="v7";
     std::ostringstream name;name<<"library-"<<libraryVersion<<"-"<<std::hex<<luid.HighPart<<"-"<<luid.LowPart<<".bin";
     p.libraryPath=directory/name.str();
     if(std::filesystem::exists(p.libraryPath,error)&&!error)

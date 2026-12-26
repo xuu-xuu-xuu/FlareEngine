@@ -13,6 +13,11 @@ cbuffer PbrConstants : register(b0)
     float4 options; // normalMapping、unlit、doubleSided；w 为 receivesShadow，G05.08 起非整数时表示 LOD dither。
     float4 look; // W06：x 模式（0 基础色/1 白模/2 Toon），y 混合，z Toon 分档，w 边缘强度。
     float4 skin; // xy：W03 调色板字节偏移/关节数；zw：IBL 多散射/法线镜面 AA 开关，旧绘制为 0。
+#ifdef SE_DEPTH_NORMAL_MOTION
+    column_major float4x4 unjitteredClipFromLocal;
+    column_major float4x4 previousUnjitteredClipFromLocal;
+    uint4 motionMeta; // x=hasMotionHistory, y=prevSkinByteOffset, z=hasPrevSkin, w=0
+#endif
 };
 Texture2D<float4> baseColorMap : register(t0);
 Texture2D<float4> normalMap : register(t1);

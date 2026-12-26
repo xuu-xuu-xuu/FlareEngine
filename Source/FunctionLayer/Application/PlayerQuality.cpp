@@ -23,7 +23,10 @@ void ApplyPlayerQuality(PlayerQuality level,FrameData& frame,const QualityProfil
     auto& post=*frame.post;
     if(profile.sampling!=QualitySampling::Scene){
         post.fxaa=profile.sampling==QualitySampling::Fxaa||profile.sampling==QualitySampling::Spatial4x;
-        post.taa=profile.sampling==QualitySampling::Taa;post.supersample4x=profile.sampling==QualitySampling::Spatial4x;}
+        post.taa=profile.sampling==QualitySampling::Taa;
+        post.taau=profile.sampling==QualitySampling::Taau;
+        if(post.taau)post.renderScale=0.75f;
+        post.supersample4x=profile.sampling==QualitySampling::Spatial4x;}
     if(!profile.allowBloom)post.bloom=false;
 }
 PlayerQualityPreference::PlayerQualityPreference(std::filesystem::path file):file_(std::move(file))

@@ -80,6 +80,8 @@ internal static unsafe partial class NativeMethods
     internal static partial int SetDof(ulong handle,float focusDistance,float focusRange,float blur);
     [LibraryImport(Library, EntryPoint="flare_session_set_ray_tracing")]
     internal static partial int SetRayTracing(ulong handle,int enabledOverride,int denoiserOverride);
+    [LibraryImport(Library, EntryPoint="flare_session_set_temporal_upscaling")]
+    internal static partial int SetTemporalUpscaling(ulong handle,int enabledOverride,float renderScale);
     [LibraryImport(Library, EntryPoint="flare_entity_set_mesh", StringMarshalling=StringMarshalling.Utf8)]
     internal static partial int SetMesh(ulong handle,ulong entity,string asset,uint length,int castsShadow,int receivesShadow);
     [LibraryImport(Library, EntryPoint="flare_camera_project_direction")]

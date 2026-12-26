@@ -397,6 +397,9 @@ def evaluate(model: FlareRtKpnNet, loader: DataLoader, device: torch.device,
 
     res = _avg_bucket(overall)
     res["families"] = {fam: _avg_bucket(bkt) for fam, bkt in sorted(by_fam.items())}
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     return res
 
 
@@ -404,6 +407,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, default=Path("NeuralTraining/dataset_temporal_v4"))
     parser.add_argument("--out", type=Path, default=Path("NeuralTraining"))
+    parser.add_argument("--init-ckpt", type=Path, default=None)
     parser.add_argument("--ckpt-name", type=str, default="best_v4.pt")
     parser.add_argument("--metrics-name", type=str, default="metrics_v4.json")
     parser.add_argument("--epochs", type=int, default=65)
@@ -439,6 +443,22 @@ def main() -> None:
     best_metrics = {}
     history = []
     t0 = time.time()
+
+    if args.init_ckpt is not None and args.init_ckpt.exists():
+        init_obj = torch.load(args.init_ckpt, map_location=device, weights_only=True)
+        init_sd = init_obj["model"] if isinstance(init_obj, dict) and "model" in init_obj else init_obj
+        model.load_state_dict(init_sd, strict=True)
+        init_m = evaluate(model, val_loader, device, None, "init_base", check_multiscale=True, compute_iso=True)
+        best_val = init_m["val_loss"]
+        best_metrics = init_m
+        best_metrics["epoch"] = 0
+        torch.save({"model": model.state_dict(), "metrics": init_m, "epoch": 0}, ckpt_dir / args.ckpt_name)
+        print(
+            f"[WarmStart] Loaded {args.init_ckpt.name}: init val={best_val:.4f} | "
+            f"GI NN={init_m['psnr_neural_gi']:.2f} (SVGF={init_m['psnr_svgf_gi']:.2f}) | "
+            f"SP NN={init_m['psnr_neural_sp']:.2f} (SVGF={init_m['psnr_svgf_sp']:.2f})",
+            flush=True,
+        )
 
     for epoch in range(1, args.epochs + 1):
         model.train()
@@ -480,6 +500,8 @@ def main() -> None:
             steps += 1
 
         scheduler.step()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         train_loss = train_loss_sum / max(1, steps)
         save_prev = (epoch == 1 or epoch % 20 == 0 or epoch == args.epochs)
         do_ms = (epoch == 1 or epoch % 10 == 0 or epoch == args.epochs)

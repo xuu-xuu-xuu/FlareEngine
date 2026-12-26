@@ -48,7 +48,8 @@ public:
         const flare::Mat4& previousClip,ID3D12Resource& depth) const;
     // 记录解析；结束时本次写入的历史颜色为 PIXEL_SHADER_RESOURCE，历史深度为 NON_PIXEL_SHADER_RESOURCE。
     HRESULT Resolve(ID3D12GraphicsCommandList& commands,D3D12StateRecording& states,D3D12TaaOutput& output,
-        ID3D12Resource& currentColor,ID3D12Resource& depth,const D3D12TaaParameters& parameters) const;
+        ID3D12Resource& currentColor,ID3D12Resource& depth,const D3D12TaaParameters& parameters,
+        ID3D12Resource* externalVelocity=nullptr) const;
 private:
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> velocityRoot_,resolveRoot_;

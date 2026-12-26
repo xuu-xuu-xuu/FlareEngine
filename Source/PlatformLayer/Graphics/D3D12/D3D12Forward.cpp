@@ -1,4 +1,5 @@
 #include "D3D12Forward.h"
+#include "PlatformLayer/Graphics/SceneSampling.h"
 #include "D3D12Presentation.h"
 #include "D3D12Gui.h"
 #include "D3D12Memory.h"
@@ -87,9 +88,12 @@ bool PrepareD3D12Forward(D3D12Presentation& p,D3D12FrameContext& frame,const D3D
         const auto inverseProjection=flare::Inverse(clusteredFrame.projection);if(!inverseProjection)return false;
         clusteredFrame.inverseProjection=*inverseProjection;
         clusteredFrame.clusterParameters={config.nearPlane,config.farPlane,float(config.lights.size()),float(config.capacity)};
-        const UINT scale=content.post&&content.post->supersample4x?2:1;
-        const UINT width=(content.sceneHdr?content.sceneHdr->color.width:content.gui?content.gui->scene->color.width:p.width)*scale;
-        const UINT height=(content.sceneHdr?content.sceneHdr->color.height:content.gui?content.gui->scene->color.height:p.height)*scale;
+        const UINT baseW=content.sceneHdr?content.sceneHdr->color.width:content.gui?content.gui->scene->color.width:p.width;
+        const UINT baseH=content.sceneHdr?content.sceneHdr->color.height:content.gui?content.gui->scene->color.height:p.height;
+        const auto rasterDims=flare::rhi::ComputeSceneRasterDimensions(
+            content.post&&content.post->supersample4x,content.post&&content.post->taau,
+            content.post?content.post->renderScale:1.0f,baseW,baseH);
+        const UINT width=rasterDims.width,height=rasterDims.height;
         clusteredFrame.clusterViewport={float(width),float(height),1.f/width,1.f/height};
         clusteredFrame.clusterModes={config.debug?1.f:0.f,config.bruteForce?1.f:0.f,0,0};
         std::memcpy(frame.forwardConstants.cpu,&clusteredFrame,sizeof(clusteredFrame));

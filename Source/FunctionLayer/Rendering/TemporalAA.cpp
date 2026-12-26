@@ -21,10 +21,22 @@ float Halton(std::uint32_t index,std::uint32_t base)
 }
 Vec3 Lerp(Vec3 first,Vec3 second,float weight){return first*(1.0f-weight)+second*weight;}
 }
+std::uint32_t TemporalJitterPhaseCount(float renderScale) noexcept
+{
+    if(!std::isfinite(renderScale)||renderScale>=0.999f)return 8u;
+    const float clamped=std::clamp(renderScale,0.5f,1.0f);
+    const auto phases=static_cast<std::uint32_t>(std::ceil(8.0f/(clamped*clamped)));
+    return std::clamp(phases,8u,32u);
+}
+TaaJitter HaltonJitter(std::uint32_t frameIndex,std::uint32_t phaseCount) noexcept
+{
+    const std::uint32_t count=std::clamp(phaseCount,1u,64u);
+    const auto phase=frameIndex%count;
+    return {Halton(phase+1u,2u)-0.5f,Halton(phase+1u,3u)-0.5f};
+}
 TaaJitter HaltonJitter(std::uint32_t frameIndex)
 {
-    const auto phase=frameIndex%8u;
-    return {Halton(phase+1u,2u)-0.5f,Halton(phase+1u,3u)-0.5f};
+    return HaltonJitter(frameIndex,8u);
 }
 Mat4 ApplyProjectionJitter(Mat4 clipFromWorld,TaaJitter jitter,std::uint32_t width,std::uint32_t height)
 {

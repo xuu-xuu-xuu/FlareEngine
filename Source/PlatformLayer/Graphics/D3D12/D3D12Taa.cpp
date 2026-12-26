@@ -263,16 +263,32 @@ HRESULT D3D12Taa::RecordVelocity(ID3D12GraphicsCommandList& commands,D3D12StateR
     return S_OK;
 }
 HRESULT D3D12Taa::Resolve(ID3D12GraphicsCommandList& commands,D3D12StateRecording& states,D3D12TaaOutput& output,
-    ID3D12Resource& currentColor,ID3D12Resource& depth,const D3D12TaaParameters& parameters) const
+    ID3D12Resource& currentColor,ID3D12Resource& depth,const D3D12TaaParameters& parameters,
+    ID3D12Resource* externalVelocity) const
 {
     if(!Ready())return E_UNEXPECTED;
-    if(!output.velocity||!output.historyColor[0]||!output.historyColor[1]||!output.historyDepth[0]||!output.historyDepth[1]
+    ID3D12Resource* activeVelocity=externalVelocity?externalVelocity:output.velocity.Get();
+    if(!activeVelocity||!output.historyColor[0]||!output.historyColor[1]||!output.historyDepth[0]||!output.historyDepth[1]
         ||!output.descriptors||!output.width||!output.height
         ||!ValidColor(currentColor.GetDesc(),output.width,output.height)||!ValidDepth(depth.GetDesc(),output.width,output.height)
         ||!std::isfinite(parameters.staticBlend)||!std::isfinite(parameters.dynamicBlend)
         ||parameters.staticBlend<0||parameters.staticBlend>1||parameters.dynamicBlend<0||parameters.dynamicBlend>1)return E_INVALIDARG;
+    if(externalVelocity)
+    {
+        const auto velDesc=externalVelocity->GetDesc();
+        if(velDesc.Dimension!=D3D12_RESOURCE_DIMENSION_TEXTURE2D||velDesc.Width!=output.width||velDesc.Height!=output.height
+            ||velDesc.Format!=DXGI_FORMAT_R16G16_FLOAT)return E_INVALIDARG;
+    }
     const UINT previous=output.historyIndex,current=1-previous;
-    HRESULT result=states.Use(commands,*output.velocity.Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,"Taa.VelocityRead");
+    {
+        const auto increment=device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const auto cpu=output.descriptors->GetCPUDescriptorHandleForHeapStart();
+        D3D12_SHADER_RESOURCE_VIEW_DESC velocitySrv{};
+        velocitySrv.Format=DXGI_FORMAT_R16G16_FLOAT;velocitySrv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+        velocitySrv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;velocitySrv.Texture2D={0,1,0,0};
+        device_->CreateShaderResourceView(activeVelocity,&velocitySrv,CpuAt(cpu,increment,previous?SlotVelocityB:SlotVelocity));
+    }
+    HRESULT result=states.Use(commands,*activeVelocity,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,"Taa.VelocityRead");
     if(SUCCEEDED(result))result=states.Use(commands,currentColor,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,"Taa.ColorRead");
     if(SUCCEEDED(result))result=states.Use(commands,depth,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,"Taa.DepthSample");
     if(SUCCEEDED(result))result=states.Use(commands,*output.historyColor[previous].Get(),D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,"Taa.HistoryRead");

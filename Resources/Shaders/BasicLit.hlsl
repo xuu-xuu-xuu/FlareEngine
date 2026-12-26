@@ -98,10 +98,21 @@ float4 PSMain(PixelInput input,bool frontFace:SV_IsFrontFace):SV_TARGET
         lookNdl=saturate(dot(n,l));lookVisibility=visibility;
         color+=DirectLight(albedo,metal,rough,n,v,l)*frameRadiance.rgb*visibility;
     }
+    bool useRtDirectLocal=false;
+#ifdef SE_SHADING_EXTENSIONS
+    useRtDirectLocal=(!blended&&probeSpacing.w>0.5);
+    if(useRtDirectLocal)
+    {
+        float3 rtDiff,rtSpec;
+        SampleRtDirectLighting(input.position.xy,rtDiff,rtSpec);
+        float3 specTint=lerp(float3(1.0,1.0,1.0),max(albedo,0.02),metal);
+        color+=rtDiff*albedo*(1.0-metal)+rtSpec*specTint;
+    }
+#endif
 #ifdef SE_CLUSTERED
     uint cluster=PixelCluster(input.position.xy,input.worldPosition);
     bool useGlobal=clusterCounters[6]!=0&&clusterModes.y<.5;
-    if(!useGlobal)
+    if(!useRtDirectLocal&&!useGlobal)
     {
         uint2 range=clusterRanges[cluster];uint count=clusterModes.y>.5?(uint)clusterParameters.z:range.y;
         [loop]for(uint item=0;item<count;++item)
@@ -116,21 +127,27 @@ float4 PSMain(PixelInput input,bool frontFace:SV_IsFrontFace):SV_TARGET
     }
     else
 #endif
-    [loop] for(uint index=0;index<(uint)framePointCount.x;++index)
+    if(!useRtDirectLocal)
     {
-        float3 delta=pointPositionRadius[index].xyz-input.worldPosition;
-        float squared=dot(delta,delta);
-        float radius=pointPositionRadius[index].w;
-        float ratio=squared/(radius*radius),window=saturate(1-ratio*ratio);
-        float attenuation=window*window/max(squared,0.0025);
-        color+=DirectLight(albedo,metal,rough,n,v,UnitVector(delta,n))*pointRadiance[index].rgb*attenuation;
+        [loop] for(uint index=0;index<(uint)framePointCount.x;++index)
+        {
+            float3 delta=pointPositionRadius[index].xyz-input.worldPosition;
+            float squared=dot(delta,delta);
+            float radius=pointPositionRadius[index].w;
+            float ratio=squared/(radius*radius),window=saturate(1-ratio*ratio);
+            float attenuation=window*window/max(squared,0.0025);
+            color+=DirectLight(albedo,metal,rough,n,v,UnitVector(delta,n))*pointRadiance[index].rgb*attenuation;
+        }
     }
 #ifdef SE_SHADING_EXTENSIONS
-    [loop]for(uint i=0;i<(uint)localLightInfo.x;++i)
+    if(!useRtDirectLocal)
     {
-        float3 toLight;
-        float attenuation=LocalLightAttenuation(i,input.worldPosition,receiverPlane,options.w!=0,toLight);
-        color+=DirectLight(albedo,metal,rough,n,v,toLight)*localRadianceSpot[i].rgb*attenuation;
+        [loop]for(uint i=0;i<(uint)localLightInfo.x;++i)
+        {
+            float3 toLight;
+            float attenuation=LocalLightAttenuation(i,input.worldPosition,receiverPlane,options.w!=0,toLight);
+            color+=DirectLight(albedo,metal,rough,n,v,toLight)*localRadianceSpot[i].rgb*attenuation;
+        }
     }
 #endif
     // W06：与 PBR 前向路径共享同一外观覆盖实现（白模/Toon）。

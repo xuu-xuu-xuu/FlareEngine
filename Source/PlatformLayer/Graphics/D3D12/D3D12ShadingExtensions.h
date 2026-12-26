@@ -2,8 +2,8 @@
 #include "D3D12Presentation.h"
 struct D3D12ShadingDefaults
 {
-    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>,5> textures; // 0:White, 1:FlatNormal, 2:Black, 3:Gray, 4:FarDepth(1.0)
-    std::shared_ptr<D3D12DescriptorRange> views; // 0..3:RGBA16F, 4:NullTex2DArray, 5:FarDepth(R32F)
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>,6> textures; // 0:White, 1:FlatNormal, 2:Black, 3:Gray, 4:FarDepth(1.0), 5:Zero(0,0,0,0)
+    std::shared_ptr<D3D12DescriptorRange> views; // 0..3:RGBA16F, 4:NullTex2DArray, 5:FarDepth(R32F), 6:Zero(RGBA16F)
     bool initialized=false;
 };
 struct D3D12OpaqueBackdrop
@@ -24,6 +24,8 @@ struct D3D12ShadingFrame
     std::vector<std::array<D3D12_CPU_DESCRIPTOR_HANDLE,D3D12ShadingTextureCount>> views;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> preResources;
     Microsoft::WRL::ComPtr<ID3D12Resource> occlusionResource;
+    Microsoft::WRL::ComPtr<ID3D12Resource> directDiffuseResource;
+    Microsoft::WRL::ComPtr<ID3D12Resource> directSpecularResource;
     std::vector<std::shared_ptr<D3D12DescriptorRange>> leases;
 };
 bool PrepareD3D12ShadingExtensions(D3D12Presentation& presentation,D3D12FrameContext& frame,const D3D12FrameContent& content,

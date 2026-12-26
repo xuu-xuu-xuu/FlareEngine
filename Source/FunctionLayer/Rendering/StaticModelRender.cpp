@@ -738,7 +738,8 @@ void AppendShadowModelDraws(const StaticRenderModel& model,const Mat4& entityWor
         {material=overrides[static_cast<std::size_t>(materialIndex)];overridden=true;}
         if(material&&material->alphaMode==MaterialAlphaMode::Blend)continue;
         if(material)
-        {draw.texture=*material->baseColor;draw.tint=material->color;draw.alphaMode=material->alphaMode;
+        {draw.texture=*material->baseColor;draw.metallicRoughnessTexture=*material->metallicRoughness;
+         draw.tint=material->color;draw.alphaMode=material->alphaMode;
          draw.alphaCutoff=material->alphaCutoff;draw.pbr.metallic=material->metallic;
          draw.pbr.roughness=material->roughness;draw.pbr.doubleSided=material->doubleSided;
          draw.userParams=material->userParams;
@@ -766,7 +767,8 @@ void AppendPbrModelDraws(const StaticRenderModel& model,const Mat4& entityWorld,
     rhi::PipelineHandle pipeline,const Mat4& viewProjection,Vec3 camera,Vec3 directionToLight,Vec3 radiance,
     std::uint32_t lodLevel,float lodDither,const Mat4* previousWorld,Vec4 look,std::span<const std::byte> skinPalette,
     std::uint32_t skinJointCount,rhi::PipelineHandle skinPipeline,
-    std::vector<std::shared_ptr<const UserSurfaceShaderSource>>* outUserSurfaces)
+    std::vector<std::shared_ptr<const UserSurfaceShaderSource>>* outUserSurfaces,
+    std::span<const std::byte> previousSkinPalette)
 {
     for(const auto& part:model.layout.parts)
     {
@@ -799,7 +801,7 @@ void AppendPbrModelDraws(const StaticRenderModel& model,const Mat4& entityWorld,
         draw.hasPreviousWorld=previousWorld!=nullptr;
         if(previousWorld)draw.previousWorld=DrawWorld(model,part,*previousWorld);
         draw.look=look;
-        if(mesh.skinned){draw.skinPalette=skinPalette;draw.skinJointCount=skinJointCount;}
+        if(mesh.skinned){draw.skinPalette=skinPalette;draw.skinJointCount=skinJointCount;draw.previousSkinPalette=previousSkinPalette;}
         output.push_back(draw);
         if(outUserSurfaces)outUserSurfaces->push_back(material->userSurface);
     }

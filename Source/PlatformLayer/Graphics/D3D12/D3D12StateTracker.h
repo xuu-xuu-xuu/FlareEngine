@@ -85,6 +85,9 @@ public:
     HRESULT Use(ID3D12GraphicsCommandList& commands,ID3D12Resource& resource,D3D12_RESOURCE_STATES desired,
         const char* pass,UINT first=0,UINT count=UINT_MAX);
     HRESULT UavBarrier(ID3D12GraphicsCommandList& commands,ID3D12Resource& resource,const char* pass);
+    void BeginBatch(ID3D12GraphicsCommandList& commands) noexcept;
+    void EndBatch() noexcept;
+    void FlushBarriers() noexcept;
     // 仅在 ExecuteCommandLists 之后调用；未提交的析构自动丢弃候选状态。
     void Commit();
     std::size_t PendingTransitions() const noexcept {return static_cast<std::size_t>(std::count_if(events_.begin(),events_.end(),[](const auto& event){return !event.activation&&!event.uav&&!event.aliasSwitch;}));}
@@ -110,5 +113,17 @@ private:
     std::unordered_map<D3D12AliasSlotState*,LocalSlotOwner> localSlots_;
     std::uint64_t pendingDiscards_=0;
     std::vector<D3D12StateEvent> events_;
+    ID3D12GraphicsCommandList* batchCommands_=nullptr;
+    std::uint32_t batchDepth_=0;
+    std::vector<D3D12_RESOURCE_BARRIER> pendingBarriers_;
+    void EmitOrQueue(ID3D12GraphicsCommandList& commands,const D3D12_RESOURCE_BARRIER& barrier);
     bool committed_=false;
+};
+struct D3D12BarrierBatchScope
+{
+    D3D12StateRecording& states;
+    D3D12BarrierBatchScope(D3D12StateRecording& s,ID3D12GraphicsCommandList& cmd) noexcept:states(s){states.BeginBatch(cmd);}
+    ~D3D12BarrierBatchScope(){states.EndBatch();}
+    D3D12BarrierBatchScope(const D3D12BarrierBatchScope&)=delete;
+    D3D12BarrierBatchScope& operator=(const D3D12BarrierBatchScope&)=delete;
 };

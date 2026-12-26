@@ -212,6 +212,7 @@ void AppendSingleFeatureComponent(const EditorSession& session, const Localizati
         return rendering ? std::get<bool>(FeatureValue(world, entity, k)) : true;
     };
     const bool rPost = rBool("render.post");
+    const bool rTaau = rBool("render.taau");
     const bool rBloom = rBool("render.bloom");
     const bool rLut = rBool("render.lutEnabled");
     const bool rShadow = rBool("render.shadowEnabled");
@@ -271,12 +272,14 @@ void AppendSingleFeatureComponent(const EditorSession& session, const Localizati
             else if (pk == "render.rayTracing") pushSubheader("rt", "EditorUi.RenderGroupRayTracing");
 
             if (!rPost && (pk == "render.bloom" || pk == "render.bloomThreshold" || pk == "render.bloomStrength" ||
-                           pk == "render.fxaa" || pk == "render.taa" || pk == "render.autoExposure" ||
+                           pk == "render.fxaa" || pk == "render.taa" || pk == "render.taau" || pk == "render.renderScale" ||
+                           pk == "render.autoExposure" ||
                            pk == "render.aces" || pk == "render.lutEnabled" || pk == "render.lutLift" ||
                            pk == "render.lutGamma" || pk == "render.lutGain" ||
                            pk == "render.vignette" || pk == "render.chromaticAberration" || pk == "render.filmGrain" ||
                            pk == "render.dofBlur" || pk == "render.dofFocusDistance" || pk == "render.dofFocusRange"))
                 continue;
+            if (rPost && !rTaau && pk == "render.renderScale") continue;
             if (rPost && !rBloom && (pk == "render.bloomThreshold" || pk == "render.bloomStrength")) continue;
             if (rPost && !rLut && (pk == "render.lutLift" || pk == "render.lutGamma" || pk == "render.lutGain")) continue;
 
@@ -384,7 +387,8 @@ void AppendSingleFeatureComponent(const EditorSession& session, const Localizati
             {
                 const bool limited = pk.starts_with("render.shadow") || pk == "render.post" || pk == "render.lod" ||
                     pk == "render.frameGraph" || pk == "render.aces" || pk.starts_with("render.bloom") ||
-                    pk == "render.taa" || pk == "render.supersample4x" || pk == "render.fxaa" ||
+                    pk == "render.taa" || pk == "render.taau" || pk == "render.renderScale" ||
+                    pk == "render.supersample4x" || pk == "render.fxaa" ||
                     pk == "render.autoExposure" || pk.starts_with("render.lut") ||
                     pk == "render.rayTracing" || pk.starts_with("render.rt");
                 row.readOnly |= (instancing && (limited || pk.starts_with("render.hlod"))) ||

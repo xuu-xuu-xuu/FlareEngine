@@ -187,6 +187,15 @@ int32_t FLARE_CALL flare_session_set_ray_tracing(FLARE_Session handle,int32_t en
         s->appearance.rtDenoiserOverride=denoiser_override;
         return FLARE_OK;});
 }
+int32_t FLARE_CALL flare_session_set_temporal_upscaling(FLARE_Session handle,int32_t enabled_override,float render_scale) noexcept
+{
+    return Protect([&]() -> int32_t {auto* s=Find(handle);if(!s)return MissingSession();
+        if(enabled_override<-1||enabled_override>1||!std::isfinite(render_scale)||(render_scale>=0.0f&&(render_scale<0.5f||render_scale>1.0f)))
+            return Error(FLARE_INVALID_ARGUMENT,"Bridge.InvalidArgument");
+        s->appearance.taauEnabledOverride=enabled_override;
+        s->appearance.taauScaleOverride=render_scale;
+        return FLARE_OK;});
+}
 int32_t FLARE_CALL flare_camera_project_direction(FLARE_Session handle,uint64_t camera_stable_id,FLARE_Vector3 direction,FLARE_Vector2* screen_uv,int32_t* in_front) noexcept
 {
     return Protect([&]() -> int32_t {auto* s=Find(handle);if(!s)return MissingSession();

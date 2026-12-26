@@ -45,9 +45,15 @@ set(raytracing_neural_output "${CMAKE_CURRENT_BINARY_DIR}/Resources/Shaders/RayT
 add_custom_command(OUTPUT "${raytracing_neural_output}" "${raytracing_neural_output}.json"
     COMMAND ShaderBuilder rt-neural "${raytracing_neural_source}" "${raytracing_neural_output}"
     DEPENDS ShaderBuilder "${raytracing_neural_source}" VERBATIM)
+set(taau_shader_source "${CMAKE_CURRENT_SOURCE_DIR}/Resources/Shaders/TaauResolve.hlsl")
+set(taau_shader_output "${CMAKE_CURRENT_BINARY_DIR}/Resources/Shaders/TaauResolve.hlsl.sebin")
+add_custom_command(OUTPUT "${taau_shader_output}" "${taau_shader_output}.json"
+    COMMAND ShaderBuilder taau "${taau_shader_source}" "${taau_shader_output}"
+    DEPENDS ShaderBuilder "${taau_shader_source}" VERBATIM)
 add_custom_target(BuildRayTracingShaders DEPENDS
     "${raytracing_output}" "${raytracing_output}.json"
-    "${raytracing_neural_output}" "${raytracing_neural_output}.json")
+    "${raytracing_neural_output}" "${raytracing_neural_output}.json"
+    "${taau_shader_output}" "${taau_shader_output}.json")
 add_dependencies(BuildShaders BuildRayTracingShaders)
 add_dependencies(FlareEditor BuildShaders)
 add_dependencies(EngineNative BuildShaders)

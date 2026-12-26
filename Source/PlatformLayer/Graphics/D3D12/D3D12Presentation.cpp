@@ -1,4 +1,5 @@
 #include "PlatformLayer/Graphics/D3D12/D3D12Presentation.h"
+#include "PlatformLayer/Graphics/SceneSampling.h"
 #include "PlatformLayer/Graphics/D3D12/D3D12Context.h"
 #include "PlatformLayer/Graphics/D3D12/D3D12Triangle.h"
 #include "PlatformLayer/Graphics/D3D12/D3D12Result.h"
@@ -873,14 +874,31 @@ bool RenderD3D12Frame(D3D12Presentation& presentation, const Localization& local
     if(forward&&!PrepareD3D12Forward(presentation,frame,content,localization)){presentation.commandList->Close();return false;}
     if(post&&!PrepareD3D12PostProcess(presentation,frame,content,localization)){presentation.commandList->Close();return false;}
     // 为几何单独提高采样密度。后处理、UI、编辑器深度及截图仍使用原尺寸。
-    if(post&&content.post->supersample4x&&!indirect)
+    const auto rasterDims=flare::rhi::ComputeSceneRasterDimensions(
+        post&&content.post->supersample4x,post&&content.post->taau,
+        post?content.post->renderScale:1.0f,sceneWidth,sceneHeight);
+    if(post&&rasterDims.coverageActive&&!indirect)
     {
-        if(!presentation.coverage||presentation.coverage->samples.color.width/2!=sceneWidth
+        const auto shaderDir=content.postPipelines[2]->prepared->program->source.path.parent_path();
+        if(rasterDims.taauActive)
+        {
+            if(!presentation.coverage||!presentation.coverage->taauMode
+                ||presentation.coverage->outputWidth!=sceneWidth||presentation.coverage->outputHeight!=sceneHeight
+                ||presentation.coverage->rasterWidth!=rasterDims.width||presentation.coverage->rasterHeight!=rasterDims.height)
+            {
+                auto next=std::make_shared<D3D12SceneCoverage>();
+                if(!next->InitializeTaau(presentation,sceneWidth,sceneHeight,rasterDims.width,rasterDims.height,
+                    shaderDir/"TaauResolve.hlsl",localization,presentation.coverage.get())){presentation.commandList->Close();return false;}
+                presentation.coverage=std::move(next);
+            }
+        }
+        else if(!presentation.coverage||presentation.coverage->taauMode
+            ||presentation.coverage->samples.color.width/2!=sceneWidth
             ||presentation.coverage->samples.color.height/2!=sceneHeight)
         {
             auto next=std::make_shared<D3D12SceneCoverage>();
-            const auto shader=content.postPipelines[2]->prepared->program->source.path.parent_path()/"SceneCoverageResolve.hlsl";
-            if(!next->Initialize(presentation,sceneWidth,sceneHeight,shader,localization)){presentation.commandList->Close();return false;}
+            if(!next->Initialize(presentation,sceneWidth,sceneHeight,shaderDir/"SceneCoverageResolve.hlsl",localization))
+            {presentation.commandList->Close();return false;}
             presentation.coverage=std::move(next);
         }
         frame.coverage=presentation.coverage;
@@ -1026,7 +1044,14 @@ bool RenderD3D12Frame(D3D12Presentation& presentation, const Localization& local
     // 调色板字节（同一演员的多个材质部件、以及同演员的阴影投射），复用同一片，
     // 保证“一层演员一份调色板”的语义同时避免逐网格重复上传。
     {
-        std::vector<std::pair<const std::byte*,std::size_t>> uploaded;
+        struct SkinUploadKey
+        {
+            const std::byte* curr=nullptr;
+            std::size_t size=0;
+            const std::byte* prev=nullptr;
+            bool operator==(const SkinUploadKey&) const=default;
+        };
+        std::vector<SkinUploadKey> uploaded;
         std::vector<D3D12UploadSlice> shared;
         const auto pack=[&](std::span<const D3D12MeshDraw> draws,std::vector<D3D12UploadSlice>& slices)
         {
@@ -1035,13 +1060,18 @@ bool RenderD3D12Frame(D3D12Presentation& presentation, const Localization& local
             {
                 const auto palette=draws[index].skinPalette;
                 if(palette.empty())continue;
-                const auto key=std::pair{palette.data(),palette.size()};
+                const auto prevPalette=(draws[index].previousSkinPalette.size()==palette.size())
+                    ?draws[index].previousSkinPalette:std::span<const std::byte>{};
+                const SkinUploadKey key{palette.data(),palette.size(),prevPalette.empty()?nullptr:prevPalette.data()};
                 const auto found=std::find(uploaded.begin(),uploaded.end(),key);
                 if(found!=uploaded.end()){slices[index]=shared[static_cast<std::size_t>(found-uploaded.begin())];continue;}
                 D3D12UploadSlice slice;
-                if(!CheckGraphicsResult(frame.uploads.Allocate(draws[index].skinJointOffset+palette.size(),16,slice),
+                const std::size_t totalBytes=palette.size()+(prevPalette.empty()?0:prevPalette.size());
+                if(!CheckGraphicsResult(frame.uploads.Allocate(totalBytes,16,slice),
                     localization,"D3D12.UploadCapacityExceeded"))return false;
-                std::memcpy(slice.cpu+draws[index].skinJointOffset,palette.data(),palette.size());
+                std::memcpy(slice.cpu,palette.data(),palette.size());
+                if(!prevPalette.empty())
+                    std::memcpy(slice.cpu+palette.size(),prevPalette.data(),prevPalette.size());
                 uploaded.push_back(key);shared.push_back(slice);slices[index]=slice;
             }
             return true;
@@ -1089,7 +1119,8 @@ bool RenderD3D12Frame(D3D12Presentation& presentation, const Localization& local
     }
     {
         MeshSubmitTimer submitSlice(meshSubmitMs);
-        if(content.meshPipeline)PrepareD3D12MeshConstants(*content.meshPipeline,content.meshes,clipFromWorld,frame);
+        if(content.meshPipeline)PrepareD3D12MeshConstants(*content.meshPipeline,content.meshes,clipFromWorld,frame,
+            &content.unjitteredViewProjection,&content.previousUnjitteredViewProjection,content.motionValid);
         PrepareMeshletOrHeterogeneous(presentation,frame,content,indirect,localization);
     }
     if(presentation.timingEnabled)presentation.commandList->EndQuery(frame.timestampQueries.Get(),D3D12_QUERY_TYPE_TIMESTAMP,0);
@@ -1341,6 +1372,12 @@ bool RenderD3D12Frame(D3D12Presentation& presentation, const Localization& local
     {
         if(!RecordD3D12OpaqueTemporal(presentation,frame,content,opaqueMeshes,*rasterColor,*rasterDepth,states,localization))return false;
         if(!RecordD3D12ShadingExtensionsPreTransparent(presentation,frame,*rasterColor,states,localization))return false;
+        if(forward&&frame.rayTracing&&frame.rayTracing->transparentReflectionsValid)
+        {
+            if(!RecordD3D12RayTracingPreTransparent(presentation,frame,content,*rasterColor,*rasterDepth,
+                rasterWidth,rasterHeight,states,localization))
+            {presentation.commandList->Close();return false;}
+        }
         const auto transparentDepthState=(frame.shading&&frame.shading->backdrop)
             ?(D3D12_RESOURCE_STATE_DEPTH_READ|D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
             :D3D12_RESOURCE_STATE_DEPTH_READ;
@@ -1369,7 +1406,28 @@ bool RenderD3D12Frame(D3D12Presentation& presentation, const Localization& local
     {
         auto* color=content.sceneHdr?content.sceneHdr->color.resource.Get():presentation.hdr.Get();
         const auto destination=content.sceneHdr?content.sceneHdr->rtv:presentation.hdrRtv;
-        if(!frame.coverage->Resolve(presentation,states,*color,*sceneDepth,destination->Cpu(),sceneDsv->Cpu(),localization))
+        if(frame.coverage->taauMode)
+        {
+            D3D12TaauParams taauParams{};
+            if(content.post)
+            {
+                taauParams.jitterX=content.post->taaJitterX;
+                taauParams.jitterY=content.post->taaJitterY;
+                taauParams.staticBlend=content.post->taaStaticBlend;
+                taauParams.dynamicBlend=content.post->taaDynamicBlend;
+                taauParams.depthThreshold=content.post->taaDepthThreshold;
+                taauParams.sharpen=std::isfinite(content.post->taauSharpen)?std::max(0.0f,content.post->taauSharpen):0.35f;
+                taauParams.historyValid=content.post->taaHistoryValid;
+                taauParams.currentUnjitteredClipFromWorld=content.post->taaCurrentClipFromWorld;
+                taauParams.previousUnjitteredClipFromWorld=content.post->taaPreviousClipFromWorld;
+            }
+            ID3D12Resource* velTex=(frame.depthNormals&&frame.depthNormals->statistics.complete&&frame.depthNormals->target)
+                ?frame.depthNormals->target->velocity.Get():nullptr;
+            if(!frame.coverage->ResolveTaau(presentation,states,velTex,taauParams,*color,*sceneDepth,
+                destination->Cpu(),sceneDsv->Cpu(),localization))
+            {presentation.commandList->Close();return false;}
+        }
+        else if(!frame.coverage->Resolve(presentation,states,*color,*sceneDepth,destination->Cpu(),sceneDsv->Cpu(),localization))
         {presentation.commandList->Close();return false;}
     }
     // G06.09/G06.10：ExecuteIndirect 之后复制参数，供 RHI 在 Fence 完成后异步读取可见数；

@@ -58,8 +58,12 @@ rhi::PostProcessSettings PreparePostProcessSettings(const rhi::PostProcessSettin
         if(!IsFinite(settings.lutGamma[index])||settings.lutGamma[index]<1e-4f||settings.lutGamma[index]>1e4f){settings.lutGamma[index]=1;limited=true;}
         if(!IsFinite(settings.lutGain[index])||std::abs(settings.lutGain[index])>1e4){settings.lutGain[index]=1;limited=true;}
     }
-    // G14：TAA 参数；矩阵非法时关闭 TAA 而不是产生 NaN 速度。
-    if(!IsFinite(settings.taaCurrentClipFromWorld)||!IsFinite(settings.taaPreviousClipFromWorld)){settings.taa=false;limited=true;}
+    // G14：TAA / TAAU 参数；矩阵非法时关闭时域重建而不是产生 NaN 速度。
+    if(!IsFinite(settings.taaCurrentClipFromWorld)||!IsFinite(settings.taaPreviousClipFromWorld)){settings.taa=false;settings.taau=false;limited=true;}
+    if(!IsFinite(settings.renderScale)||settings.renderScale<0.5f||settings.renderScale>1.0f)
+    {settings.renderScale=IsFinite(settings.renderScale)?std::clamp(settings.renderScale,0.5f,1.0f):0.75f;limited=true;}
+    if(!IsFinite(settings.taaJitterX)||std::abs(settings.taaJitterX)>1.0f){settings.taaJitterX=0.0f;limited=true;}
+    if(!IsFinite(settings.taaJitterY)||std::abs(settings.taaJitterY)>1.0f){settings.taaJitterY=0.0f;limited=true;}
     settings.taaStaticBlend=limit(settings.taaStaticBlend,1,0.1f);settings.taaDynamicBlend=limit(settings.taaDynamicBlend,1,0.2f);
     if(!IsFinite(settings.taaDepthThreshold)||settings.taaDepthThreshold<=0||settings.taaDepthThreshold>1){settings.taaDepthThreshold=0.05f;limited=true;}
     if(!IsFinite(settings.taaVelocityThreshold)||settings.taaVelocityThreshold<=0||settings.taaVelocityThreshold>1){settings.taaVelocityThreshold=0.01f;limited=true;}

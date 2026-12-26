@@ -87,10 +87,13 @@ float SampleOcclusion(float2 uv)
 }
 
 // ==================== Unity 风格简明着色器接口与内置变量 ====================
-#define _Time           float4(flareTime.x * 0.05, flareTime.x, flareTime.x * 2.0, flareTime.x * 3.0)
-#define _SinTime        float4(sin(flareTime.x * 0.125), sin(flareTime.x * 0.25), sin(flareTime.x * 0.5), flareTime.y)
-#define _CosTime        float4(cos(flareTime.x * 0.125), cos(flareTime.x * 0.25), cos(flareTime.x * 0.5), flareTime.z)
-#define unity_DeltaTime float4(flareTime.w, 1.0 / max(flareTime.w, 1e-5), flareTime.w, flareTime.w)
+static bool flareUseOverrideTime = false;
+static float4 flareOverrideTime = float4(0.0, 0.0, 1.0, 0.0);
+float4 FlareGetTime() { return flareUseOverrideTime ? flareOverrideTime : flareTime; }
+#define _Time           float4(FlareGetTime().x * 0.05, FlareGetTime().x, FlareGetTime().x * 2.0, FlareGetTime().x * 3.0)
+#define _SinTime        float4(sin(FlareGetTime().x * 0.125), sin(FlareGetTime().x * 0.25), sin(FlareGetTime().x * 0.5), FlareGetTime().y)
+#define _CosTime        float4(cos(FlareGetTime().x * 0.125), cos(FlareGetTime().x * 0.25), cos(FlareGetTime().x * 0.5), FlareGetTime().z)
+#define unity_DeltaTime float4(FlareGetTime().w, 1.0 / max(FlareGetTime().w, 1e-5), FlareGetTime().w, FlareGetTime().w)
 
 struct FlareVertexData
 {
@@ -263,11 +266,27 @@ float3 FlareSampleSceneColor(float2 screenUV)
     return float3(0.0, 0.0, 0.0);
 #endif
 }
-// 透明表面屏幕空间反射步进（对齐 UE5 SingleLayerWater / Unity HDRP Transparent SSR，950m 远山覆盖 + 顶边平滑衰减）
+// 透明表面反射查询：当 DXR 1.1 透明混合光追激活时优先返回真实屏外+屏内硬件光追反射（t32），否则平滑回退 24 步屏幕空间 SSR。
 float FlareTraceScreenReflection(FlareSurfInput IN, float3 worldReflectDir, out float3 reflColor)
 {
     reflColor = float3(0.0, 0.0, 0.0);
     float confidence = 0.0;
+#if defined(SE_SHADING_EXTENSIONS) && !defined(SE_SHADOW_PASS) && !defined(SE_DEPTH_NORMALS)
+    {
+        float fragDist = max(1e-3, length(IN.cameraPos - IN.worldPos));
+        float3 rtReflRgb = 0.0;
+        bool rtReflHit = false;
+        if (SampleRtTransparentReflection(IN.pixelPos, fragDist, rtReflRgb, rtReflHit))
+        {
+            if (rtReflHit)
+            {
+                reflColor = rtReflRgb;
+                return 1.0;
+            }
+            return 0.0;
+        }
+    }
+#endif
 #if defined(SE_SHADING_EXTENSIONS) && defined(SE_CLUSTERED) && !defined(SE_SHADOW_PASS) && !defined(SE_DEPTH_NORMALS)
     if (globalSh[8].w > 0.5)
     {

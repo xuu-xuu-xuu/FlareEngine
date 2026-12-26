@@ -15,7 +15,7 @@
 | 单播命令 | `Scripts.Commands` | `ScriptCommands` | 同步发给单一接收者并立即获得 `bool` 处理结果 |
 | 昼夜时间 | `Scripts.Session.TimeOfDay` | `TimeOfDayService` | 读取太阳/天空/时间快照、跳转时刻、调整流速 |
 | 玩家画质 | `Scripts.Session.PlayerQuality` | `F_QualityLevel`（旧名 `QualityLevel`） | 查询或切换并持久化玩家画质档位 |
-| 硬件光追与降噪 | `F_Graphics`（静态类，直接调用） | `F_Graphics` / `F_RayTracingDenoiser` | 运行时热切混合硬件光追开关与降噪档位（`Neural` / `SVGF` / `Raw`） |
+| 硬件光追、超分与降噪 | `F_Graphics`（静态类，直接调用） | `F_Graphics` / `F_RayTracingDenoiser` | 运行时热切混合硬件光追开关、降噪档位（`Neural` / `SVGF` / `Raw`）及 `TAAU` 时域超分缩放（`0.50..1.00`） |
 | 电影景深覆盖 | `Scripts.Session.SetDepthOfField(...)` | `EngineSession` | 运行时动态修改对焦距离、焦深范围与散景虚化强度 |
 
 ::: tip 命名兼容说明
@@ -825,6 +825,8 @@ public class ShopPedestal : F_Behaviour
 | `void SetLook(int mode, float blend = 1f)` | `mode`：`0` 基础色 / `1` 白模 / `2` Toon / `-1` 清除并恢复场景设置；`blend`：混合权重 | 运行时切换全局外观覆盖模式 |
 | `void SetDepthOfField(float focusDistance, float focusRange, float blur)` | `focusDistance`：对焦距离（米）；`focusRange`：清晰焦深范围（米）；`blur`：散景强度 `0..1`（传负数清除覆盖并恢复场景设置） | 运行时动态热覆盖 20-Tap Vogel 散景电影景深 |
 | `void SetRayTracing(bool? enabled = null, F_RayTracingDenoiser? denoiser = null)` | `enabled`：`true` 开 / `false` 关 / `null` 沿用场景；`denoiser`：降噪档位或 `null` 沿用场景 | 运行时热覆盖 DXR 1.1 混合硬件光追开关与空间重建模式（静态快捷入口见下方 `F_Graphics`） |
+| `void SetTemporalUpscaling(bool? enabled = null, float? renderScale = null)` | `enabled`：`true` 开启 `TAAU` / `false` 关闭 / `null` 沿用场景；`renderScale`：内部渲染分辨率比例 `0.50f..1.00f`（自动钳制）或 `null` 沿用场景 | 运行时热覆盖纯 SM 6.5 时域超分辨率（`TAAU`）开关与渲染缩放（玩家画质配置 JSON 的 `sampling` 字段亦支持 `"taau"`） |
+| `void ResetTemporalUpscaling()` | 无 | 清除运行时 `TAAU` 开关与渲染缩放覆盖，恢复场景 `RenderSettings` 默认值 |
 | `void SetSky(SkyState? state)` | `state`：`SkyState` 结构体（含 `Zenith`/`Horizon`/`Ground`/`SunColor`、`SunIntensity`、`SunAngularRadius`，颜色为线性 `0..1`），传 `null` 恢复场景默认 | 运行时覆盖程序化天空颜色与太阳盘参数 |
 
 ::: warning 编辑器预览下读写 `PlayerQuality` 的注意事项
@@ -832,9 +834,9 @@ public class ShopPedestal : F_Behaviour
 2. `EngineSession.PlayerQuality` 的属性声明类型为兼容枚举 `QualityLevel`，与 `F_QualityLevel` 数值完全一致；脚本中若使用 `F_QualityLevel` 枚举，读写时请做显式转换：`(F_QualityLevel)Scripts.Session.PlayerQuality` 与 `Scripts.Session.PlayerQuality = (QualityLevel)level`。
 :::
 
-### 6.3 硬件光追与降噪热切换：`F_Graphics` 与 `F_RayTracingDenoiser` {#ray-tracing}
+### 6.3 硬件光追、降噪与时域超分热切换：`F_Graphics` 与 `F_RayTracingDenoiser` {#ray-tracing}
 
-源码位置：[`FlareErgonomics.cs#L795`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/a71c1cb/Source/FunctionLayer/Scripting/Managed/FlareErgonomics.cs#L795) · [`EngineSession.cs#L12`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/a71c1cb/Source/FunctionLayer/Scripting/Managed/EngineSession.cs#L12)
+源码位置：[`FlareErgonomics.cs`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/main/Source/FunctionLayer/Scripting/Managed/FlareErgonomics.cs) · [`EngineSession.cs`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/main/Source/FunctionLayer/Scripting/Managed/EngineSession.cs)
 
 **`F_RayTracingDenoiser`** — 硬件光线追踪空间降噪重建模式枚举：
 
@@ -850,14 +852,20 @@ public class ShopPedestal : F_Behaviour
 | :--- | :--- | :--- |
 | `static void SetRayTracing(bool? enabled = null, F_RayTracingDenoiser? denoiser = null)` | `enabled`：覆盖总开关；`denoiser`：覆盖降噪模式（传 `null` 表示该项不覆盖、沿用场景原值） | 即时在运行态生效，不修改磁盘场景文件；硬件不支持 DXR 1.1 时安全无损回退光栅 |
 | `static void ResetRayTracing()` | 无 | 清除所有运行时光追覆盖，恢复当前场景 `RenderSettings` 的默认配置 |
+| `static void SetTemporalUpscaling(bool? enabled = null, float? renderScale = null)` | `enabled`：覆盖 `TAAU` 时域超分开关；`renderScale`：覆盖内部渲染缩放比例 `0.50f..1.00f`（例如 `0.75f` 质量档、`0.67f` 均衡档、`0.50f` 性能档，传 `null` 表示沿用原值） | 运行时零重启热切换纯 SM 6.5 `TAAU` 时域超分；开启时自动启用 `post` 并让位冗余 `FXAA` / `TAA` / `4× SSAA` |
+| `static void ResetTemporalUpscaling()` | 无 | 清除所有运行时 `TAAU` 超分覆盖，恢复场景 `RenderSettings` 默认值 |
 
 ```csharp
 using FlareEngine;
 
-public class RayTracingAndDofHotkeys : F_Behaviour
+public class RayTracingAndTaauHotkeys : F_Behaviour
 {
     public override void F_Update(float delta)
     {
+        // F5: 开启纯 SM 6.5 TAAU 时域超分（67% 均衡档内部渲染缩放 -> 100% 原生分辨率输出）
+        if (F_Input.KeyDown(F_Key.F5))
+            F_Graphics.SetTemporalUpscaling(enabled: true, renderScale: 0.67f);
+
         // F6: 开启混合硬件光追并启用纯 HLSL 神经重建 (SENN4)
         if (F_Input.KeyDown(F_Key.F6))
             F_Graphics.SetRayTracing(enabled: true, denoiser: F_RayTracingDenoiser.Neural);
@@ -866,10 +874,11 @@ public class RayTracingAndDofHotkeys : F_Behaviour
         if (F_Input.KeyDown(F_Key.F7))
             F_Graphics.SetRayTracing(enabled: true, denoiser: F_RayTracingDenoiser.Svgf);
 
-        // F9: 恢复当前场景默认光追配置，并开关一次过场近景景深
+        // F9: 恢复当前场景默认光追与超分配置，并开关一次过场近景景深
         if (F_Input.KeyDown(F_Key.F9))
         {
             F_Graphics.ResetRayTracing();
+            F_Graphics.ResetTemporalUpscaling();
             Scripts.Session.SetDepthOfField(focusDistance: 3.5f, focusRange: 2.0f, blur: 0.65f);
         }
     }

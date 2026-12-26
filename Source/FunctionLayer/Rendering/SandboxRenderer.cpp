@@ -180,7 +180,7 @@ bool SandboxRenderer::Initialize(const RenderSurface& surface, const Localizatio
         occlusionTimingEnabled_=occlusionEnabled_&&occlusionTimingLength>0
             &&!(occlusionTimingLength==1&&occlusionTimingValue[0]==L'0');
         occlusionCommitted_=false;
-        previousViewProjectionValid_=false;previousWorlds_.clear();
+        previousViewProjectionValid_=false;previousWorlds_.clear();previousSkinPalettes_.clear();
         indoorHistoryValid_=false;lastSceneWidth_=0;lastSceneHeight_=0;lastIndoorSceneToken_=0;
         const bool initialPostAces=basic&&acesLength==0?true:acesToneMap;
         if((scene_==SandboxScene::PostProcess||basic)&&!post_.Initialize(*device_,resources/"Shaders",initialPostAces))return false;
@@ -532,8 +532,12 @@ RenderResult SandboxRenderer::Render(const RenderFrame& frame, const Localizatio
         if(environment!=featureEnvironment_)
         {std::swap(pipeline_,featureEnvironmentPipeline_);std::swap(skyPipeline_,featureEnvironmentSky_);featureEnvironment_=environment;previousViewProjectionValid_=false;indoorHistoryValid_=false;rayTracingHistoryValid_=false;}
         const bool taa=postFrame&&frame.data->post->taa;
-        if(taa!=taaEnabled_){previousViewProjectionValid_=false;indoorHistoryValid_=false;rayTracingHistoryValid_=false;previousWorlds_.clear();}
-        taaEnabled_=taa;autoExposureEnabled_=postFrame&&frame.data->post->autoExposure;lutEnabled_=postFrame&&frame.data->post->lutEnabled;
+        const bool taau=postFrame&&frame.data->post->taau;
+        const float renderScale=(postFrame&&frame.data->post)?std::clamp(frame.data->post->renderScale,0.5f,1.0f):0.75f;
+        if(taa!=taaEnabled_||taau!=taauEnabled_||std::abs(renderScale-taauRenderScale_)>1e-4f)
+        {previousViewProjectionValid_=false;indoorHistoryValid_=false;rayTracingHistoryValid_=false;previousWorlds_.clear();previousSkinPalettes_.clear();}
+        taaEnabled_=taa;taauEnabled_=taau;taauRenderScale_=renderScale;
+        autoExposureEnabled_=postFrame&&frame.data->post->autoExposure;lutEnabled_=postFrame&&frame.data->post->lutEnabled;
         if(frame.data&&frame.data->sceneRenderSettings){occlusionEnabled_=frame.data->occlusion;occlusionHudEnabled_=frame.data->occlusionCounters;occlusionTimingEnabled_=frame.data->occlusionTiming;frameGraphEnabled_=frame.data->frameGraph;}
         else {occlusionEnabled_=occlusionHudEnabled_=occlusionTimingEnabled_=frameGraphEnabled_=false;}
         const bool aces=frame.data&&frame.data->sceneRenderSettings&&frame.data->acesToneMap;
@@ -744,17 +748,21 @@ RenderResult SandboxRenderer::Render(const RenderFrame& frame, const Localizatio
     if(result&&!forward){result=commands->BeginPass({flare::rhi::PassKind::Clear,flare::rhi::ResourceUse::ColorWrite,flare::rhi::ResourceUse::DepthWrite,"Clear"});if(result)result=commands->EndPass();}
     const auto viewProjectionBase=camera_?camera_->viewProjection:flare::Mat4{};
     const auto projectionBase=camera_?camera_->projection:flare::Mat4{};
-    const auto framebufferScale=editor?frame.data->editorGui.framebufferScale:flare::Vec2{1,1};
-    const auto sceneWidth=editor?static_cast<std::uint32_t>(std::max(1l,std::lround(frame.data->sceneViewport.width*(framebufferScale.x>0?framebufferScale.x:1)))):frame.surface.width;
-    const auto sceneHeight=editor?static_cast<std::uint32_t>(std::max(1l,std::lround(frame.data->sceneViewport.height*(framebufferScale.y>0?framebufferScale.y:1)))):frame.surface.height;
-    const auto geometryScale=flare::rhi::SceneRasterScale(postFrame&&frame.data&&frame.data->post&&frame.data->post->supersample4x,sceneWidth,sceneHeight);
+    const auto sceneWidth=editor?editorTarget_->Targets().width:frame.surface.width;
+    const auto sceneHeight=editor?editorTarget_->Targets().height:frame.surface.height;
+    const auto rasterDims=flare::rhi::ComputeSceneRasterDimensions(
+        postFrame&&frame.data&&frame.data->post&&frame.data->post->supersample4x,
+        taauEnabled_&&postFrame,taauRenderScale_,sceneWidth,sceneHeight);
     const bool taaFrame=taaEnabled_&&postFrame&&frame.surface.width&&frame.surface.height;
-    const auto taaJitter=flare::HaltonJitter(static_cast<std::uint32_t>(frame.updateIndex));
-    const auto viewProjection=taaFrame?flare::ApplyProjectionJitter(viewProjectionBase,
-        taaJitter,sceneWidth*geometryScale,sceneHeight*geometryScale):viewProjectionBase;
+    const bool taauFrame=taauEnabled_&&postFrame&&frame.surface.width&&frame.surface.height;
+    const bool jitterFrame=taaFrame||taauFrame;
+    const auto jitterPhases=taauFrame?flare::TemporalJitterPhaseCount(taauRenderScale_):8u;
+    const auto taaJitter=flare::HaltonJitter(static_cast<std::uint32_t>(frame.updateIndex),jitterPhases);
+    const auto viewProjection=jitterFrame?flare::ApplyProjectionJitter(viewProjectionBase,
+        taaJitter,rasterDims.width,rasterDims.height):viewProjectionBase;
     // 直接基于相机原始投影矩阵施加抖动，避免 (P*V)*V^-1 在大远近比下放大 float32 远裁面舍入误差。
-    const auto clipFromView=taaFrame?flare::ApplyProjectionJitter(projectionBase,
-        taaJitter,sceneWidth*geometryScale,sceneHeight*geometryScale):projectionBase;
+    const auto clipFromView=jitterFrame?flare::ApplyProjectionJitter(projectionBase,
+        taaJitter,rasterDims.width,rasterDims.height):projectionBase;
     if(result&&forward)result=commands->ConfigureView(viewProjection);
     if(result&&forward&&frame.data&&!frame.data->particles.batches.empty())
     {
@@ -767,7 +775,7 @@ RenderResult SandboxRenderer::Render(const RenderFrame& frame, const Localizatio
         }
         result=commands->ConfigureParticles(particles,ResourceDirectory()/"Shaders/ParticleBillboard.hlsl");
     }
-    const flare::rhi::DepthNormalSettings geometrySettings{frame.data&&camera_&&(frame.data->depthNormals||frame.data->gtao||frame.data->contactShadows||frame.data->gpuDrivenHiZ||frame.data->indoor.Enabled()||frame.data->rayTracing.Active())};
+    const flare::rhi::DepthNormalSettings geometrySettings{frame.data&&camera_&&(frame.data->depthNormals||taaFrame||taauFrame||frame.data->gtao||frame.data->contactShadows||frame.data->gpuDrivenHiZ||frame.data->indoor.Enabled()||frame.data->rayTracing.Active())};
     std::optional<flare::rhi::ScreenSpaceOcclusionSettings> screenSettings;
     if(frame.data&&camera_&&(frame.data->gtao||frame.data->contactShadows))
     {
@@ -1109,6 +1117,7 @@ RenderResult SandboxRenderer::Render(const RenderFrame& frame, const Localizatio
         // W03：调色板字节在本帧内被绘制列表借用，只在帧开始时整体清空；
         // 逐候选清空会让先前绘制的 span 失效。
         skinPaletteStorage_.clear();
+        std::unordered_map<flare::StableEntityId,std::vector<std::byte>> currentSkinPalettes;
         for(std::size_t candidateIndex=0;candidateIndex<candidates.size();++candidateIndex)
         {
             const auto& candidate=candidates[candidateIndex];
@@ -1119,7 +1128,18 @@ RenderResult SandboxRenderer::Render(const RenderFrame& frame, const Localizatio
                 [](const auto& entry){return entry.skinned;});
             std::uint32_t skinJointCount=0;
             std::span<const std::byte> skinPalette;
-            if(skinnedModel)skinPalette=BuildSkinPalette(mesh.skinPalette,model->source->joints.size(),skinJointCount);
+            std::span<const std::byte> prevSkinPalette;
+            if(skinnedModel)
+            {
+                skinPalette=BuildSkinPalette(mesh.skinPalette,model->source->joints.size(),skinJointCount);
+                if(!skinPalette.empty())
+                {
+                    currentSkinPalettes[mesh.entity].assign(skinPalette.begin(),skinPalette.end());
+                    const auto prevSkinIt=previousSkinPalettes_.find(mesh.entity);
+                    if(prevSkinIt!=previousSkinPalettes_.end()&&prevSkinIt->second.size()==skinPalette.size())
+                        prevSkinPalette=prevSkinIt->second;
+                }
+            }
             auto skinDrawPipeline=!instancing?(shadowFilterFrame?
                 (featureEnvironment_||EnvironmentScene(scene_)?*filterPipelines.skinnedEnvironment:*filterPipelines.skinned):clusteredFrame?
                 (featureEnvironment_||EnvironmentScene(scene_)?*clusterPipelines.skinnedEnvironment:*clusterPipelines.skinned):cascadedFrame?
@@ -1225,7 +1245,7 @@ RenderResult SandboxRenderer::Render(const RenderFrame& frame, const Localizatio
             {
                 flare::AppendPbrModelDraws(*model,mesh.world,overrides,meshes,drawPipeline,viewProjection,camera_->position,
                     forward?flare::Vec3{0,0,1}:lightDirection,forward?flare::Vec3{}:radiance,level,dither,previousWorld,look,
-                    skinPalette,skinJointCount,skinDrawPipeline,&meshSurfaces);
+                    skinPalette,skinJointCount,skinDrawPipeline,&meshSurfaces,prevSkinPalette);
             };
             if(lodTransitionActive&&lodBlend<1.0f)
             {
@@ -1252,6 +1272,7 @@ RenderResult SandboxRenderer::Render(const RenderFrame& frame, const Localizatio
             std::unordered_map<flare::StableEntityId,flare::Mat4> currentWorlds;
             for(const auto& candidate:candidates)if(candidate.instance)currentWorlds[candidate.instance->entity]=candidate.instance->world;
             previousWorlds_=std::move(currentWorlds);
+            previousSkinPalettes_=std::move(currentSkinPalettes);
         }
         if(hlodEnabled_&&camera_&&frame.data)
         {
@@ -1556,6 +1577,31 @@ RenderResult SandboxRenderer::Render(const RenderFrame& frame, const Localizatio
                     lighting.rayTracing.historyValid=rayTracingHistoryValid_&&previousViewProjectionValid_
                         &&lastSceneWidth_==sceneWidth&&lastSceneHeight_==sceneHeight
                         &&lastRayTracingSceneToken_==rtSceneToken;
+                    if(!frame.data->rectangleLights.empty())
+                    {
+                        std::vector<const flare::RectangleLightInstance*> rectList;
+                        rectList.reserve(frame.data->rectangleLights.size());
+                        for(const auto& rl:frame.data->rectangleLights)rectList.push_back(&rl);
+                        std::stable_sort(rectList.begin(),rectList.end(),[](const auto* a,const auto* b){return a->entity<b->entity;});
+                        for(const auto* rl:rectList)
+                        {
+                            if(lighting.rtLocalLights.size()>=4096u)break;
+                            const auto& e=rl->emitter;
+                            if(!flare::IsFinite(e.center)||!flare::IsFinite(e.halfU)||!flare::IsFinite(e.halfV)||!flare::IsFinite(e.radiance))continue;
+                            if(e.radiance.x<=0.f&&e.radiance.y<=0.f&&e.radiance.z<=0.f)continue;
+                            const flare::Vec3 cr=flare::Cross(e.halfU,e.halfV);
+                            const float area=4.f*flare::Length(cr);
+                            if(!std::isfinite(area)||area<=1e-6f)continue;
+                            const float peakRad=(std::max)({e.radiance.x,e.radiance.y,e.radiance.z});
+                            const float effRange=std::clamp(std::sqrt(area*peakRad*400.f),2.f,2000.f);
+                            flare::rhi::RtPolymorphicLight poly{};
+                            poly.posRadius={e.center.x,e.center.y,e.center.z,effRange};
+                            poly.radianceType={e.radiance.x,e.radiance.y,e.radiance.z,2.f};
+                            poly.dirSoftRadius={e.halfU.x,e.halfU.y,e.halfU.z,area};
+                            poly.aux0={e.halfV.x,e.halfV.y,e.halfV.z,0.f};
+                            lighting.rtLocalLights.push_back(poly);
+                        }
+                    }
                 }
             }
             if(shadingFrame&&camera_&&frame.data)
@@ -1746,12 +1792,19 @@ RenderResult SandboxRenderer::Render(const RenderFrame& frame, const Localizatio
                         }
                         // 深度和覆盖用本帧抖动投影；历史颜色位于固定像素网格，速度只包含真实运动。
                         settings->taa=taaEnabled_;
-                        if(taaEnabled_)
+                        settings->taau=taauEnabled_;
+                        settings->renderScale=taauRenderScale_;
+                        if(taaEnabled_||taauEnabled_)
                         {
+                            settings->taaJitterX=taaJitter.x;
+                            settings->taaJitterY=taaJitter.y;
                             settings->taaCurrentClipFromWorld=viewProjectionBase;
                             settings->taaPreviousClipFromWorld=previousViewProjection_;
+                            const auto currCamId=camera_?camera_->entity:0ull;
                             settings->taaHistoryValid=previousViewProjectionValid_
-                                &&lastSurfaceWidth_==frame.surface.width&&lastSurfaceHeight_==frame.surface.height;
+                                &&lastSurfaceWidth_==frame.surface.width&&lastSurfaceHeight_==frame.surface.height
+                                &&lastTaaSceneWidth_==sceneWidth&&lastTaaSceneHeight_==sceneHeight
+                                &&lastTaaCameraId_==currCamId;
                         }
                         if(frame.data&&frame.data->referenceUiOverlays)overlays=flare::PreparePostProcessOverlays(frame.data->ui,diagnostics);}
                     // 反射、漫反射继续采样 IBL，自定义天空和编辑器的天空开关只决定背景。
@@ -1836,10 +1889,12 @@ RenderResult SandboxRenderer::Render(const RenderFrame& frame, const Localizatio
     if(result)result=device_->Resize(frame.surface.width,frame.surface.height);
     const bool indoorActive=frame.data&&camera_&&frame.data->indoor.Enabled();
     const bool rtActive=frame.data&&camera_&&frame.data->rayTracing.Active();
-    if((taaFrame||indoorActive||rtActive)&&result)
+    if((taaFrame||taauFrame||indoorActive||rtActive)&&result)
     {
         previousViewProjection_=viewProjectionBase;previousViewProjectionValid_=true;
         lastSurfaceWidth_=frame.surface.width;lastSurfaceHeight_=frame.surface.height;
+        lastTaaSceneWidth_=sceneWidth;lastTaaSceneHeight_=sceneHeight;
+        lastTaaCameraId_=camera_?camera_->entity:0ull;
     }
     const auto activeSceneToken=(indoorActive||rtActive)?ComputeIndoorSceneToken(scene_,frame.data):0ull;
     if((indoorActive||rtActive)&&result)

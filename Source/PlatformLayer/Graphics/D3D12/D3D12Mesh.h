@@ -57,6 +57,7 @@ struct D3D12MeshDraw
     // 呈现层在本帧复制作业里写入上传环，再由 RecordD3D12Meshes 绑定到参数 4 的 t8。
     std::span<const std::byte> skinPalette;
     std::uint32_t skinJointOffset=0,skinJointCount=0;
+    std::span<const std::byte> previousSkinPalette;
     flare::MaterialAlphaMode alphaMode=flare::MaterialAlphaMode::Opaque;
     float alphaCutoff=.5f;
     flare::rhi::ShadingMaterialConstants layers;
@@ -67,6 +68,7 @@ struct D3D12MeshDraw
     flare::Aabb worldBounds;
     bool hasWorldBounds=false;
     bool staticShadowCaster=false;
+    bool castsShadow=true;
     std::span<const flare::rhi::GeometryCluster> geometryClusters;
     std::array<flare::Vec4,8> userParams{};
 };
@@ -86,7 +88,10 @@ bool ValidateD3D12MeshDraws(const D3D12MeshPipeline& pipeline,std::span<const D3
 // 仅在关联 FrameContext 已完成复用等待且分配 Draw 常量后记录。
 // 在任何 GPU Pass 录制前只打包一次；主颜色/通用预绘共享同一 b0 切片。
 void PrepareD3D12MeshConstants(const D3D12MeshPipeline& pipeline,std::span<const D3D12MeshDraw> draws,
-    const flare::Mat4& viewProjection,D3D12FrameContext& frame);
+    const flare::Mat4& viewProjection,D3D12FrameContext& frame,
+    const flare::Mat4* unjitteredViewProjection=nullptr,
+    const flare::Mat4* previousUnjitteredViewProjection=nullptr,
+    bool motionValid=false);
 // indirect 为空表示普通绘制；非空时与 draws 一一对应（G06.10 多批次）。
 void RecordD3D12Meshes(const D3D12MeshPipeline& pipeline,std::span<const D3D12MeshDraw> draws,
     const flare::Mat4& viewProjection,D3D12FrameContext& frame,ID3D12GraphicsCommandList& commands,UINT width,UINT height,

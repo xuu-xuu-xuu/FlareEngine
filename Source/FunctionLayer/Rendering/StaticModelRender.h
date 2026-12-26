@@ -153,7 +153,8 @@ void AppendPbrModelDraws(const StaticRenderModel& model,const Mat4& entityWorld,
     std::uint32_t lodLevel=0,float lodDither=0,const Mat4* previousWorld=nullptr,
     Vec4 look={},std::span<const std::byte> skinPalette={},std::uint32_t skinJointCount=0,
     rhi::PipelineHandle skinPipeline={},
-    std::vector<std::shared_ptr<const UserSurfaceShaderSource>>* outUserSurfaces=nullptr);
+    std::vector<std::shared_ptr<const UserSurfaceShaderSource>>* outUserSurfaces=nullptr,
+    std::span<const std::byte> previousSkinPalette={});
 void AppendShadowModelDraws(const StaticRenderModel& model,const Mat4& entityWorld,std::vector<rhi::DrawIndexed>& output,
     std::uint32_t lodLevel=0,std::span<const std::byte> skinPalette={},std::uint32_t skinJointCount=0,
     rhi::PipelineHandle skinPipeline={},std::span<const std::shared_ptr<const PbrRenderMaterial>> overrides={},

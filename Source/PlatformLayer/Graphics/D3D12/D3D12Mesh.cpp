@@ -185,9 +185,25 @@ bool ValidateD3D12MeshDraws(const D3D12MeshPipeline& pipeline,std::span<const D3
     return true;
 }
 
-void PrepareD3D12MeshConstants(const D3D12MeshPipeline& pipeline,std::span<const D3D12MeshDraw> draws,
-    const flare::Mat4& viewProjection,D3D12FrameContext& frame)
+struct PbrMotionExtension
 {
+    flare::Mat4 unjitteredClipFromLocal;
+    flare::Mat4 previousUnjitteredClipFromLocal;
+    std::uint32_t hasMotionHistory=0;
+    std::uint32_t prevSkinByteOffset=0;
+    std::uint32_t hasPrevSkin=0;
+    std::uint32_t pad=0;
+};
+static_assert(sizeof(flare::rhi::PbrDrawConstants)+sizeof(PbrMotionExtension)<=flare::rhi::PbrConstantStride);
+
+void PrepareD3D12MeshConstants(const D3D12MeshPipeline& pipeline,std::span<const D3D12MeshDraw> draws,
+    const flare::Mat4& viewProjection,D3D12FrameContext& frame,
+    const flare::Mat4* unjitteredViewProjection,
+    const flare::Mat4* previousUnjitteredViewProjection,
+    bool motionValid)
+{
+    const auto& currVp=(unjitteredViewProjection&&flare::IsFinite(*unjitteredViewProjection))?*unjitteredViewProjection:viewProjection;
+    const auto& prevVp=(previousUnjitteredViewProjection&&flare::IsFinite(*previousUnjitteredViewProjection))?*previousUnjitteredViewProjection:currVp;
     for(size_t index=0;index<draws.size();++index)
     {
         const auto& draw=draws[index];const auto& program=draw.pipeline?*draw.pipeline:pipeline;const auto& slice=frame.drawConstants[index];
@@ -203,6 +219,19 @@ void PrepareD3D12MeshConstants(const D3D12MeshPipeline& pipeline,std::span<const
                 {p.normalMapping?1.0f:0.0f,draw.unlit?1.0f:0.0f,p.cullFront?2.0f:(p.doubleSided?1.0f:0.0f),p.lodDither!=0.0f?p.lodDither:(p.receivesShadow?1.0f:0.0f)},
                 draw.look,{static_cast<float>(draw.skinJointOffset),static_cast<float>(draw.skinJointCount),p.multiscatter?1.f:0.f,p.specularAA?1.f:0.f}};
             std::memcpy(slice.cpu,&constants,sizeof(constants));
+            if(slice.size>=sizeof(constants)+sizeof(PbrMotionExtension))
+            {
+                const bool hasPrevWorld=motionValid&&draw.hasPreviousWorld&&flare::IsFinite(draw.previousWorld);
+                const bool hasPrevSkin=hasPrevWorld&&!draw.skinPalette.empty()&&draw.previousSkinPalette.size()==draw.skinPalette.size();
+                const PbrMotionExtension motionExt{
+                    currVp*draw.world,
+                    prevVp*(hasPrevWorld?draw.previousWorld:draw.world),
+                    hasPrevWorld?1u:0u,
+                    hasPrevSkin?static_cast<std::uint32_t>(draw.skinJointOffset+draw.skinPalette.size()):draw.skinJointOffset,
+                    hasPrevSkin?1u:0u,
+                    0u};
+                std::memcpy(static_cast<std::byte*>(slice.cpu)+sizeof(constants),&motionExt,sizeof(motionExt));
+            }
         }
         else
         {

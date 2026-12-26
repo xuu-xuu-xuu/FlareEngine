@@ -407,7 +407,7 @@ bool Bindings(ID3D12ShaderReflection& shader,rhi::PipelineKind kind,bool vertex,
     {
         D3D12_SHADER_INPUT_BIND_DESC binding{};if(FAILED(shader.GetResourceBindingDesc(index,&binding)))return false;
         if((binding.Type==D3D_SIT_CBUFFER&&binding.BindPoint>=5&&binding.BindPoint<=7)
-            ||(binding.Type==D3D_SIT_TEXTURE&&binding.BindPoint>=13&&binding.BindPoint<=31))++expected;
+            ||(binding.Type==D3D_SIT_TEXTURE&&binding.BindPoint>=13&&binding.BindPoint<=34))++expected;
     }
     if(!userSurface&&desc.BoundResources!=expected){reason="bindings="+std::to_string(desc.BoundResources)+", expected="+std::to_string(expected);return false;}
     bool constants=false,frame=false,instances=false,bones=false,filter=false,material=false,shadingFrame=false,shadingMaterial=false,localLights=false,localShadow=false;UINT samplers=0,textures=0,clusters=0,shadingTextures=0;
@@ -425,10 +425,10 @@ bool Bindings(ID3D12ShaderReflection& shader,rhi::PipelineKind kind,bool vertex,
         else if(shadingLayout&&!vertex&&binding.Type==D3D_SIT_TEXTURE&&binding.BindPoint==25
             &&binding.Dimension==D3D_SRV_DIMENSION_TEXTURE2DARRAY&&binding.ReturnType==D3D_RETURN_TYPE_FLOAT)
         {localShadow=true;if(std::strcmp(binding.Name,"localShadowMap")){reason="local shadow texture register/name";return false;}}
-        else if(shadingLayout&&!vertex&&binding.Type==D3D_SIT_TEXTURE&&((binding.BindPoint>=13&&binding.BindPoint<=24)||(binding.BindPoint>=26&&binding.BindPoint<=31))
+        else if(shadingLayout&&!vertex&&binding.Type==D3D_SIT_TEXTURE&&((binding.BindPoint>=13&&binding.BindPoint<=24)||(binding.BindPoint>=26&&binding.BindPoint<=34))
             &&binding.Dimension==D3D_SRV_DIMENSION_TEXTURE2D&&binding.ReturnType==D3D_RETURN_TYPE_FLOAT&&!(shadingTextures&(1u<<(binding.BindPoint-13))))
         {
-            const char* names[]{"screenOcclusionMap","directEnergyMap","diffuseProbeMap","ltcMatrixMap","ltcAmplitudeMap","skinDiffuseMap","coatWeightMap","coatRoughnessMap","coatNormalMap","sheenColorMap","sheenRoughnessMap","anisotropyMap","localShadowMap","sceneDepthMap","sceneColorMap","userTex0Map","userTex1Map","userTex2Map","userTex3Map"};
+            const char* names[]{"screenOcclusionMap","directEnergyMap","diffuseProbeMap","ltcMatrixMap","ltcAmplitudeMap","skinDiffuseMap","coatWeightMap","coatRoughnessMap","coatNormalMap","sheenColorMap","sheenRoughnessMap","anisotropyMap","localShadowMap","sceneDepthMap","sceneColorMap","userTex0Map","userTex1Map","userTex2Map","userTex3Map","rtTransparentReflectionMap","rtDirectDiffuseMap","rtDirectSpecularMap"};
             if(std::strcmp(binding.Name,names[binding.BindPoint-13])){reason="shading texture register/name";return false;}
             shadingTextures|=1u<<(binding.BindPoint-13);
         }

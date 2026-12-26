@@ -8,12 +8,20 @@ struct RTInstanceData
     float4 worldRow0;
     float4 worldRow1;
     float4 worldRow2;
-    float4 normalRow0;
+    float4 normalRow0;     // xyz=法线矩阵行0, w=Alpha裁切阈值(<0表示完全不透明Opaque)
     float4 normalRow1;
     float4 normalRow2;
     float4 baseColor;      // rgb=线性基色乘子, a=不透明度
     float4 materialParams; // x=金属度, y=粗糙度, z=无光照自发光(0/1), w=双面(0/1)
-    uint4 meshMeta;        // x=网格描述符槽(0..63 或 0xFFFFFFFF), y=顶点步长字节, z=索引数, w=存在有效反照率贴图(0/1)
+    uint4 meshMeta;        // x=网格描述符槽(0..511 或 0xFFFFFFFF), y=顶点步长字节, z=索引数, w=贴图掩码(bit0=Albedo, bit1=MetallicRoughness)
+};
+
+struct RTPolymorphicLight
+{
+    float4 posRadius;     // Point/Spot: xyz=position, w=range; Rectangle: xyz=center, w=effectiveRange
+    float4 radianceType;  // rgb=linear radiance, w=type (0=Point, 1=Spot, 2=Rectangle)
+    float4 dirSoftRadius; // Point/Spot: xyz=spotDir, w=softRadius; Rectangle: xyz=halfU, w=area
+    float4 aux0;          // Spot: x=innerCos, y=outerCos; Rectangle: xyz=halfV, w=0
 };
 
 cbuffer RayTracingConstants : register(b0, space0)
@@ -72,6 +80,11 @@ Texture2D<float4> rtInputE : register(t14, space0);
 #ifndef SE_RT_COMPOSITE_ONLY
 Texture2D<uint> rtInputU0 : register(t15, space0);
 Texture2D<uint> rtInputU1 : register(t16, space0);
+Texture2D<float2> sceneVelocity : register(t17, space0);
+StructuredBuffer<RTPolymorphicLight> rtLights : register(t18, space0);
+Texture2D<uint2> rtReservoirIn : register(t19, space0);
+ByteAddressBuffer rtGeomSrcVb : register(t20, space0);
+ByteAddressBuffer rtGeomSkinPalette : register(t21, space0);
 
 RWTexture2D<float4> rtOutA : register(u0, space0);
 RWTexture2D<float4> rtOutB : register(u1, space0);
@@ -80,10 +93,14 @@ RWTexture2D<float2> rtVisibilityOut : register(u3, space0);
 RWByteAddressBuffer rtRadianceCache : register(u4, space0);
 RWTexture2D<uint> rtOutU0 : register(u5, space0);
 RWTexture2D<uint> rtOutU1 : register(u6, space0);
+RWTexture2D<uint2> rtReservoirOut : register(u7, space0);
+RWByteAddressBuffer rtGeomDstVb : register(u8, space0);
 
-ByteAddressBuffer rtMeshVertices[64] : register(t0, space1);
-Buffer<uint> rtMeshIndices[64] : register(t0, space2);
-Texture2D<float4> rtMeshAlbedo[64] : register(t0, space3);
+static const uint MaxUniqueRtMeshes = 512u;
+ByteAddressBuffer rtMeshVertices[512] : register(t0, space1);
+Buffer<uint> rtMeshIndices[512] : register(t0, space2);
+Texture2D<float4> rtMeshAlbedo[512] : register(t0, space3);
+Texture2D<float4> rtMeshMr[512] : register(t0, space4);
 #endif
 
 SamplerState linearClampSampler : register(s0, space0);
@@ -252,6 +269,31 @@ float Luminance(float3 c)
 
 #ifndef SE_RT_COMPOSITE_ONLY
 
+bool EvaluateCandidateAlphaMask(uint instId, uint primIdx, float2 bary)
+{
+    if (instId >= rtIndirectFlags.z) return true;
+    RTInstanceData inst = rtInstances[instId];
+    float cutoff = inst.normalRow0.w;
+    if (cutoff < 0.0) return true;
+    if (cutoff > 1.0) return false;
+    float alpha = inst.baseColor.a;
+    uint slot = inst.meshMeta.x;
+    uint stride = inst.meshMeta.y;
+    if (slot < MaxUniqueRtMeshes && stride >= 32u && (primIdx * 3u + 2u) < inst.meshMeta.z && (inst.meshMeta.w & 1u) != 0u)
+    {
+        uint i0 = rtMeshIndices[NonUniformResourceIndex(slot)].Load(primIdx * 3u + 0u);
+        uint i1 = rtMeshIndices[NonUniformResourceIndex(slot)].Load(primIdx * 3u + 1u);
+        uint i2 = rtMeshIndices[NonUniformResourceIndex(slot)].Load(primIdx * 3u + 2u);
+        float b0 = 1.0 - bary.x - bary.y;
+        float2 uv0 = asfloat(rtMeshVertices[NonUniformResourceIndex(slot)].Load2(i0 * stride + 24u));
+        float2 uv1 = asfloat(rtMeshVertices[NonUniformResourceIndex(slot)].Load2(i1 * stride + 24u));
+        float2 uv2 = asfloat(rtMeshVertices[NonUniformResourceIndex(slot)].Load2(i2 * stride + 24u));
+        float2 hitUv = b0 * uv0 + bary.x * uv1 + bary.y * uv2;
+        alpha *= rtMeshAlbedo[NonUniformResourceIndex(slot)].SampleLevel(linearWrapSampler, hitUv, 0.0).a;
+    }
+    return alpha >= cutoff;
+}
+
 bool TraceAnyHitShadow(float3 origin, float3 direction, float maxDist)
 {
     RayDesc ray;
@@ -260,9 +302,16 @@ bool TraceAnyHitShadow(float3 origin, float3 direction, float maxDist)
     ray.TMin = 0.002;
     ray.TMax = maxDist;
 
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-    q.TraceRayInline(sceneTlas, RAY_FLAG_NONE, 0xFF, ray);
-    q.Proceed();
+    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(sceneTlas, RAY_FLAG_NONE, 0x02u, ray);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            if (EvaluateCandidateAlphaMask(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
+                q.CommitNonOpaqueTriangleHit();
+        }
+    }
     return q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
 }
 
@@ -271,7 +320,9 @@ static const uint RadianceCacheMask = 65535u;
 
 void ComputeRadianceCacheKey(float3 worldPos, float3 normal, float viewDist, out uint slot, out uint tag)
 {
-    float lod = clamp(floor(log2(max(1.0, viewDist * 0.15))), 0.0, 5.0);
+    float3 camWorld = mul(rtWorldFromView, float4(0.0, 0.0, 0.0, 1.0)).xyz;
+    float camDist = length(worldPos - camWorld);
+    float lod = clamp(floor(log2(max(1.0, camDist * 0.15))), 0.0, 5.0);
     float cellSize = 0.35 * exp2(lod);
     int3 cell = int3(floor(worldPos / cellSize));
     int2 nb = int2(floor((EncodeOctNormal(normal) * 0.5 + 0.5) * 3.99));
@@ -317,9 +368,15 @@ void UpdateRadianceCache(float3 worldPos, float3 normal, float viewDist, float3 
             f16tof32(oldEntry.y & 0xFFFFu),
             f16tof32(oldEntry.y >> 16),
             f16tof32(oldEntry.z & 0xFFFFu)), 0.0, 32.0);
-        float alpha = (age > 12u || oldCount == 0u) ? 0.5 : max(0.08, 1.0 / float(min(oldCount + 1u, 16u)));
+        float oldLum = dot(oldVal, float3(0.2126, 0.7152, 0.0722));
+        float newLum = dot(val, float3(0.2126, 0.7152, 0.0722));
+        float relDelta = abs(newLum - oldLum) / max(max(oldLum, newLum), 0.10);
+        // 稳态保持 1/16 低噪平滑；开关灯或遮挡突变时自动提速 alpha->0.55 并回落计数消除多弹射 GI 余晖
+        float transientBoost = smoothstep(0.45, 0.80, relDelta);
+        float baseAlpha = (age > 12u || oldCount == 0u) ? 0.5 : max(0.08, 1.0 / float(min(oldCount + 1u, 16u)));
+        float alpha = lerp(baseAlpha, 0.55, transientBoost);
         val = lerp(oldVal, val, alpha);
-        newCount = min(oldCount + 1u, 255u);
+        newCount = (transientBoost > 0.5) ? 2u : min(oldCount + 1u, 255u);
     }
     uint rg16 = (f32tof16(val.x) & 0xFFFFu) | ((f32tof16(val.y) & 0xFFFFu) << 16);
     uint bCnt = (f32tof16(val.z) & 0xFFFFu) | (newCount << 16);
@@ -346,9 +403,16 @@ float4 EvaluateSceneRay(float3 origin, float3 rayDir, float maxDist, float fallb
     ray.TMin = 0.004;
     ray.TMax = maxDist;
 
-    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
-    q.TraceRayInline(sceneTlas, RAY_FLAG_NONE, 0xFF, ray);
-    q.Proceed();
+    RayQuery<RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> q;
+    q.TraceRayInline(sceneTlas, RAY_FLAG_NONE, 0x01u, ray);
+    while (q.Proceed())
+    {
+        if (q.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+        {
+            if (EvaluateCandidateAlphaMask(q.CandidateInstanceID(), q.CandidatePrimitiveIndex(), q.CandidateTriangleBarycentrics()))
+                q.CommitNonOpaqueTriangleHit();
+        }
+    }
 
     if (q.CommittedStatus() != COMMITTED_TRIANGLE_HIT)
     {
@@ -368,11 +432,14 @@ float4 EvaluateSceneRay(float3 origin, float3 rayDir, float maxDist, float fallb
     RTInstanceData inst = rtInstances[instId];
     float3 hitAlbedo = inst.baseColor.rgb;
     float3 hitNormal = -rayDir;
+    float metal = saturate(inst.materialParams.x);
+    float rough = clamp(inst.materialParams.y, 0.045, 1.0);
+    float hitAo = 1.0;
 
     uint slot = inst.meshMeta.x;
     uint stride = inst.meshMeta.y;
     uint primIdx = q.CommittedPrimitiveIndex();
-    if (slot < 64u && stride >= 32u && (primIdx * 3u + 2u) < inst.meshMeta.z)
+    if (slot < MaxUniqueRtMeshes && stride >= 32u && (primIdx * 3u + 2u) < inst.meshMeta.z)
     {
         uint i0 = rtMeshIndices[NonUniformResourceIndex(slot)].Load(primIdx * 3u + 0u);
         uint i1 = rtMeshIndices[NonUniformResourceIndex(slot)].Load(primIdx * 3u + 1u);
@@ -396,14 +463,24 @@ float4 EvaluateSceneRay(float3 origin, float3 rayDir, float maxDist, float fallb
         if (dot(hitNormal, -rayDir) < 0.0)
             hitNormal = -hitNormal;
 
-        if (inst.meshMeta.w != 0u)
+        if ((inst.meshMeta.w & 3u) != 0u)
         {
             float2 uv0 = asfloat(rtMeshVertices[NonUniformResourceIndex(slot)].Load2(i0 * stride + 24u));
             float2 uv1 = asfloat(rtMeshVertices[NonUniformResourceIndex(slot)].Load2(i1 * stride + 24u));
             float2 uv2 = asfloat(rtMeshVertices[NonUniformResourceIndex(slot)].Load2(i2 * stride + 24u));
             float2 hitUv = b0 * uv0 + b1 * uv1 + b2 * uv2;
-            float3 sampledTex = rtMeshAlbedo[NonUniformResourceIndex(slot)].SampleLevel(linearWrapSampler, hitUv, 1.5).rgb;
-            hitAlbedo *= sampledTex;
+            if ((inst.meshMeta.w & 1u) != 0u)
+            {
+                float3 sampledTex = rtMeshAlbedo[NonUniformResourceIndex(slot)].SampleLevel(linearWrapSampler, hitUv, 1.5).rgb;
+                hitAlbedo *= sampledTex;
+            }
+            if ((inst.meshMeta.w & 2u) != 0u)
+            {
+                float3 orm = rtMeshMr[NonUniformResourceIndex(slot)].SampleLevel(linearWrapSampler, hitUv, 1.5).rgb;
+                hitAo = lerp(1.0, saturate(orm.r), 0.85);
+                rough = clamp(inst.materialParams.y * orm.g, 0.045, 1.0);
+                metal = saturate(inst.materialParams.x * orm.b);
+            }
         }
     }
     outHitNormal = hitNormal;
@@ -413,8 +490,6 @@ float4 EvaluateSceneRay(float3 origin, float3 rayDir, float maxDist, float fallb
         return float4(min(max(hitAlbedo, 0.0), 64.0), 1.0);
     }
 
-    float metal = saturate(inst.materialParams.x);
-    float rough = clamp(inst.materialParams.y, 0.05, 1.0);
     float3 diffuseAlbedo = hitAlbedo * (1.0 - metal);
     float3 f0 = lerp(float3(0.04, 0.04, 0.04), hitAlbedo, metal);
     float3 cachedBounce = QueryRadianceCache(hitWorldPos, hitNormal, hitT);
@@ -438,22 +513,20 @@ float4 EvaluateSceneRay(float3 origin, float3 rayDir, float maxDist, float fallb
                 {
                     float3 screenHdr = min(max(sourceHdr.SampleLevel(linearClampSampler, screenUv, 0.0).rgb, 0.0), 32.0);
                     float3 combined = screenHdr + diffuseAlbedo * cachedBounce * 0.70;
-                    if (allowCacheUpdate && (rtExtraFlags.y & 2u) == 0u)
-                        UpdateRadianceCache(hitWorldPos, hitNormal, hitT, combined);
                     return float4(min(combined, 64.0), 1.0);
                 }
             }
         }
     }
 
-    float3 radiance = diffuseAlbedo * (EvaluateEnvironmentOrSky(hitNormal, 0.85) * 0.45 + cachedBounce * 0.75);
+    float3 radiance = diffuseAlbedo * (EvaluateEnvironmentOrSky(hitNormal, 0.85) * 0.45 + cachedBounce * 0.75) * hitAo;
     if (metal > 0.02)
     {
         float3 reflDir = reflect(rayDir, hitNormal);
-        radiance += f0 * EvaluateEnvironmentOrSky(reflDir, rough) * (1.0 - rough * 0.5);
+        radiance += f0 * EvaluateEnvironmentOrSky(reflDir, rough) * (1.0 - rough * 0.5) * hitAo;
     }
 
-    // RIS（重采样重要性采样）：在太阳 + 普通点光 + 局部聚光/点光中按未遮挡贡献权重随机抽 1 盏灯打真实阴影光线，根治局部光穿墙。
+    // RIS（重采样重要性采样）：在太阳 + 多态局部光缓冲（Point / Spot / Rectangle）中按未遮挡贡献权重随机抽样打真实阴影光线，根治局部光穿墙。
     float sumW = 0.0;
     float chosenW = 0.0;
     float3 chosenContrib = 0.0;
@@ -483,74 +556,141 @@ float4 EvaluateSceneRay(float3 origin, float3 rayDir, float maxDist, float fallb
         }
     }
 
-    [loop] for (uint pIdx = 0; pIdx < rtFlags.w; ++pIdx)
+    uint polyLightCount = rtExtraFlags.y >> 16u;
+    if (polyLightCount > 0u)
     {
-        float3 delta = rtPointPosRange[pIdx].xyz - hitWorldPos;
-        float distSq = dot(delta, delta);
-        float radius = max(0.05, rtPointPosRange[pIdx].w);
-        if (distSq < radius * radius)
+        uint sampleCount = min(polyLightCount, 8u);
+        float invProb = float(polyLightCount) / float(sampleCount);
+        uint startSeed = uint(frac(uLight * 4099.0) * float(polyLightCount));
+        [loop] for (uint sIdx = 0; sIdx < sampleCount; ++sIdx)
         {
-            float dist = sqrt(max(distSq, 1e-6));
-            float3 lDir = delta / dist;
-            float ndl = saturate(dot(hitNormal, lDir));
-            if (ndl > 0.0)
+            uint lIdx = (polyLightCount <= 8u) ? sIdx : ((startSeed + sIdx * 97u) % polyLightCount);
+            RTPolymorphicLight pl = rtLights[lIdx];
+            uint lType = uint(round(pl.radianceType.w));
+            float3 lDir = float3(0.0, 1.0, 0.0);
+            float dist = 1.0;
+            float3 leAtten = 0.0;
+            if (lType <= 1u)
             {
+                float3 delta = pl.posRadius.xyz - hitWorldPos;
+                float distSq = dot(delta, delta);
+                float radius = max(0.05, pl.posRadius.w);
+                if (distSq >= radius * radius) continue;
+                dist = sqrt(max(distSq, 1e-6));
+                lDir = delta / dist;
                 float ratio = distSq / (radius * radius);
                 float win = saturate(1.0 - ratio * ratio);
                 float atten = (win * win) / max(distSq, 0.01);
-                float3 c = diffuseAlbedo * (1.0 / Pi) * rtPointRadiance[pIdx].rgb * (atten * ndl);
-                float w = Luminance(c);
-                if (w > 1e-5)
+                if (lType == 1u)
                 {
-                    sumW += w;
-                    r = frac(r * 1.6180339 + 0.3173);
-                    if (r * sumW < w)
-                    {
-                        chosenW = w;
-                        chosenContrib = c;
-                        chosenDir = lDir;
-                        chosenDist = max(0.02, dist - 0.02);
-                    }
+                    float cosCone = dot(-lDir, pl.dirSoftRadius.xyz);
+                    float spot = saturate((cosCone - pl.aux0.y) / max(1e-4, pl.aux0.x - pl.aux0.y));
+                    atten *= spot * spot * (3.0 - 2.0 * spot);
+                }
+                leAtten = pl.radianceType.rgb * atten;
+            }
+            else
+            {
+                float3 hu = pl.dirSoftRadius.xyz;
+                float3 hv = pl.aux0.xyz;
+                float3 emitN = SafeUnit(cross(hu, hv), float3(0.0, 0.0, 1.0));
+                if (dot(emitN, hitWorldPos - pl.posRadius.xyz) <= 0.0) continue;
+                float3 delta = pl.posRadius.xyz - hitWorldPos;
+                float distSq = max(dot(delta, delta), 0.01);
+                dist = sqrt(distSq);
+                lDir = delta / dist;
+                float emitCos = saturate(dot(emitN, -lDir));
+                leAtten = pl.radianceType.rgb * (pl.dirSoftRadius.w * emitCos / distSq);
+            }
+            float ndl = saturate(dot(hitNormal, lDir));
+            if (ndl <= 0.0) continue;
+            float3 c = diffuseAlbedo * (1.0 / Pi) * leAtten * (ndl * invProb);
+            float w = Luminance(c);
+            if (w > 1e-5)
+            {
+                sumW += w;
+                r = frac(r * 1.6180339 + 0.3173);
+                if (r * sumW < w)
+                {
+                    chosenW = w;
+                    chosenContrib = c;
+                    chosenDir = lDir;
+                    chosenDist = max(0.02, dist - 0.02);
                 }
             }
         }
     }
-
-    [loop] for (uint lIdx = 0; lIdx < rtIndirectFlags.w; ++lIdx)
+    else
     {
-        float3 delta = rtLocalPosRange[lIdx].xyz - hitWorldPos;
-        float distSq = dot(delta, delta);
-        float radius = max(0.05, rtLocalPosRange[lIdx].w);
-        if (distSq < radius * radius)
+        [loop] for (uint pIdx = 0; pIdx < rtFlags.w; ++pIdx)
         {
-            float dist = sqrt(max(distSq, 1e-6));
-            float3 lDir = delta / dist;
-            float ndl = saturate(dot(hitNormal, lDir));
-            if (ndl > 0.0)
+            float3 delta = rtPointPosRange[pIdx].xyz - hitWorldPos;
+            float distSq = dot(delta, delta);
+            float radius = max(0.05, rtPointPosRange[pIdx].w);
+            if (distSq < radius * radius)
             {
-                float ratio = distSq / (radius * radius);
-                float win = saturate(1.0 - ratio * ratio);
-                float atten = (win * win) / max(distSq, 0.01);
-                if (rtLocalRadiance[lIdx].w > 0.5)
+                float dist = sqrt(max(distSq, 1e-6));
+                float3 lDir = delta / dist;
+                float ndl = saturate(dot(hitNormal, lDir));
+                if (ndl > 0.0)
                 {
-                    float cosCone = dot(-lDir, rtLocalDirection[lIdx].xyz);
-                    float innerCos = rtLocalDirection[lIdx].w;
-                    float outerCos = rtLocalCone[lIdx].x;
-                    float spot = saturate((cosCone - outerCos) / max(1e-4, innerCos - outerCos));
-                    atten *= spot * spot;
-                }
-                float3 c = diffuseAlbedo * (1.0 / Pi) * rtLocalRadiance[lIdx].rgb * (atten * ndl);
-                float w = Luminance(c);
-                if (w > 1e-5)
-                {
-                    sumW += w;
-                    r = frac(r * 1.6180339 + 0.7131);
-                    if (r * sumW < w)
+                    float ratio = distSq / (radius * radius);
+                    float win = saturate(1.0 - ratio * ratio);
+                    float atten = (win * win) / max(distSq, 0.01);
+                    float3 c = diffuseAlbedo * (1.0 / Pi) * rtPointRadiance[pIdx].rgb * (atten * ndl);
+                    float w = Luminance(c);
+                    if (w > 1e-5)
                     {
-                        chosenW = w;
-                        chosenContrib = c;
-                        chosenDir = lDir;
-                        chosenDist = max(0.02, dist - 0.02);
+                        sumW += w;
+                        r = frac(r * 1.6180339 + 0.3173);
+                        if (r * sumW < w)
+                        {
+                            chosenW = w;
+                            chosenContrib = c;
+                            chosenDir = lDir;
+                            chosenDist = max(0.02, dist - 0.02);
+                        }
+                    }
+                }
+            }
+        }
+
+        [loop] for (uint lIdx = 0; lIdx < rtIndirectFlags.w; ++lIdx)
+        {
+            float3 delta = rtLocalPosRange[lIdx].xyz - hitWorldPos;
+            float distSq = dot(delta, delta);
+            float radius = max(0.05, rtLocalPosRange[lIdx].w);
+            if (distSq < radius * radius)
+            {
+                float dist = sqrt(max(distSq, 1e-6));
+                float3 lDir = delta / dist;
+                float ndl = saturate(dot(hitNormal, lDir));
+                if (ndl > 0.0)
+                {
+                    float ratio = distSq / (radius * radius);
+                    float win = saturate(1.0 - ratio * ratio);
+                    float atten = (win * win) / max(distSq, 0.01);
+                    if (rtLocalRadiance[lIdx].w > 0.5)
+                    {
+                        float cosCone = dot(-lDir, rtLocalDirection[lIdx].xyz);
+                        float innerCos = rtLocalDirection[lIdx].w;
+                        float outerCos = rtLocalCone[lIdx].x;
+                        float spot = saturate((cosCone - outerCos) / max(1e-4, innerCos - outerCos));
+                        atten *= spot * spot;
+                    }
+                    float3 c = diffuseAlbedo * (1.0 / Pi) * rtLocalRadiance[lIdx].rgb * (atten * ndl);
+                    float w = Luminance(c);
+                    if (w > 1e-5)
+                    {
+                        sumW += w;
+                        r = frac(r * 1.6180339 + 0.7131);
+                        if (r * sumW < w)
+                        {
+                            chosenW = w;
+                            chosenContrib = c;
+                            chosenDir = lDir;
+                            chosenDist = max(0.02, dist - 0.02);
+                        }
                     }
                 }
             }
@@ -573,10 +713,6 @@ float4 EvaluateSceneRay(float3 origin, float3 rayDir, float maxDist, float fallb
     }
 
     float3 clampedRad = min(max(radiance, 0.0), 64.0);
-    if (allowCacheUpdate && (rtExtraFlags.y & 2u) == 0u)
-    {
-        UpdateRadianceCache(hitWorldPos, hitNormal, hitT, clampedRad);
-    }
     return float4(clampedRad, 1.0);
 }
 
@@ -661,9 +797,16 @@ void CSTraceVisibility(uint3 dispatchId : SV_DispatchThreadID)
         aoRay.TMin = 0.002;
         aoRay.TMax = rtTracingParams.x;
 
-        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> qAo;
-        qAo.TraceRayInline(sceneTlas, RAY_FLAG_NONE, 0xFF, aoRay);
-        qAo.Proceed();
+        RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> qAo;
+        qAo.TraceRayInline(sceneTlas, RAY_FLAG_NONE, 0x01u, aoRay);
+        while (qAo.Proceed())
+        {
+            if (qAo.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+            {
+                if (EvaluateCandidateAlphaMask(qAo.CandidateInstanceID(), qAo.CandidatePrimitiveIndex(), qAo.CandidateTriangleBarycentrics()))
+                    qAo.CommitNonOpaqueTriangleHit();
+            }
+        }
         if (qAo.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
         {
             float hitRatio = saturate(qAo.CommittedRayT() / max(1e-3, rtTracingParams.x));
@@ -702,9 +845,16 @@ void CSTraceVisibility(uint3 dispatchId : SV_DispatchThreadID)
             shRay.TMin = 0.002;
             shRay.TMax = rtTracingParams.y;
 
-            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> qSh;
-            qSh.TraceRayInline(sceneTlas, RAY_FLAG_NONE, 0xFF, shRay);
-            qSh.Proceed();
+            RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> qSh;
+            qSh.TraceRayInline(sceneTlas, RAY_FLAG_NONE, 0x02u, shRay);
+            while (qSh.Proceed())
+            {
+                if (qSh.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE)
+                {
+                    if (EvaluateCandidateAlphaMask(qSh.CandidateInstanceID(), qSh.CandidatePrimitiveIndex(), qSh.CandidateTriangleBarycentrics()))
+                        qSh.CommitNonOpaqueTriangleHit();
+                }
+            }
             if (qSh.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
             {
                 shadow = 0.0;
@@ -806,10 +956,16 @@ void CSTemporalVisibility(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupTh
 
     if ((uint(round(rtTemporalParams.y)) & 1u) != 0u)
     {
+        float2 currUv = FullUv(fullPixel);
         float4 prevClip = mul(rtPreviousClipFromWorld, float4(worldPos, 1.0));
-        if (prevClip.w > 1e-6)
+        bool camUvOk = (prevClip.w > 1e-6);
+        float2 camPrevUv = camUvOk ? (prevClip.xy / prevClip.w * float2(0.5, -0.5) + 0.5) : currUv;
+        float2 objVel = sceneVelocity.Load(int3(fullPixel, 0));
+        bool hasObjVel = all(abs(objVel) <= 1.5);
+        float2 prevUv = hasObjVel ? (currUv + objVel) : camPrevUv;
+        float objectMotion = (hasObjVel && camUvOk) ? length(prevUv - camPrevUv) : 0.0;
+        if (hasObjVel || camUvOk)
         {
-            float2 prevUv = prevClip.xy / prevClip.w * float2(0.5, -0.5) + 0.5;
             if (all(prevUv >= 0.0) && all(prevUv < 1.0))
             {
                 int visScaleI = max(1, int(rtExtraFlags.z));
@@ -820,7 +976,7 @@ void CSTemporalVisibility(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupTh
                 float2 f = frac(prevTexel);
                 float2 histSum = 0.0;
                 float lenSum = 0.0, varSum = 0.0, wSum = 0.0, penHistMax = 0.0;
-                float depthTol = max(0.05, viewDist * 0.05);
+                float depthTol = max(0.05, viewDist * (0.05 + min(0.35, objectMotion * 4.0)));
 
                 [unroll] for (int oy = 0; oy <= 1; ++oy)
                 {
@@ -1037,8 +1193,8 @@ void CSTraceIndirect(uint3 dispatchId : SV_DispatchThreadID)
     float3 viewDir = SafeUnit(cameraWorld - worldPos, worldNormal);
     float3 rayOrigin = worldPos + worldNormal * max(rtTracingParams.z, viewDist * 0.0015);
 
-    bool sparseUpdate = ((uint(halfPixel.x) & 3u) == (rtFlags.x & 3u))
-        && ((uint(halfPixel.y) & 3u) == ((rtFlags.x >> 2u) & 3u));
+    bool sparseUpdate = ((uint(halfPixel.x) & 1u) == (rtFlags.x & 1u))
+        && ((uint(halfPixel.y) & 1u) == ((rtFlags.x >> 1u) & 1u));
     float2 uRis = SampleSequence2D(uint2(halfPixel), rtFlags.x, 4u);
 
     float specHitT = rtTracingParams.y;
@@ -1070,9 +1226,12 @@ void CSTraceIndirect(uint3 dispatchId : SV_DispatchThreadID)
         float2 uGi = SampleSequence2D(uint2(halfPixel), rtFlags.x, 3u);
         float3 giDir = SampleCosineHemisphere(uGi, worldNormal);
         float3 giHitN = 0.0;
-        float4 tracedGi = EvaluateSceneRay(rayOrigin, giDir, rtTracingParams.y * 0.5, 0.75, true, uRis.y, sparseUpdate, giHitT, giHitN);
+        float4 tracedGi = EvaluateSceneRay(rayOrigin, giDir, rtTracingParams.y * 0.5, 0.75, true, uRis.y, false, giHitT, giHitN);
         // 仅当命中附近表面时计入额外反弹漫反射，避免与已有天空/IBL 环境漫反射重复叠加。
         float3 bounceIrradiance = tracedGi.w > 0.5 ? tracedGi.rgb : float3(0.0, 0.0, 0.0);
+        // 将主表面真实入射间接辐照度写入世界空间缓存（供下一弹命中该表面时读取，杜绝单墙自身直接光 4x 自激回声）。
+        if (sparseUpdate && (rtExtraFlags.y & 2u) == 0u)
+            UpdateRadianceCache(worldPos, worldNormal, viewDist, bounceIrradiance);
         giOut = float4(min(max(bounceIrradiance, 0.0), 32.0), viewDist);
         if (tracedGi.w > 0.5)
             giHitOct = EncodeOctNormal(giHitN);
@@ -1514,16 +1673,23 @@ void CSTemporalIndirect(uint3 dispatchId : SV_DispatchThreadID)
         bool hasSurfUv = false;
 
         float4 prevClip = mul(rtPreviousClipFromWorld, float4(worldPos, 1.0));
-        if (prevClip.w > 1e-6)
+        bool camUvOk = (prevClip.w > 1e-6);
+        float2 camPrevUv = camUvOk ? (prevClip.xy / prevClip.w * float2(0.5, -0.5) + 0.5) : currUv;
+        float2 objVel = sceneVelocity.Load(int3(fullPixel, 0));
+        bool hasObjVel = all(abs(objVel) <= 1.5);
+        float objectMotion = 0.0;
+        if (hasObjVel || camUvOk)
         {
-            prevUv = prevClip.xy / prevClip.w * float2(0.5, -0.5) + 0.5;
+            prevUv = hasObjVel ? (currUv + objVel) : camPrevUv;
+            objectMotion = (hasObjVel && camUvOk) ? length(prevUv - camPrevUv) : 0.0;
+            flatFactor *= saturate(1.0 - objectMotion * 40.0);
             if (all(prevUv >= 0.0) && all(prevUv < 1.0))
             {
                 hasSurfUv = true;
                 float2 prevTexel = prevUv * float2(extent) - prevSubOff;
                 int2 baseTc = int2(floor(prevTexel));
                 float2 f = frac(prevTexel);
-                float depthTol = max(0.08, currSpec.w * 0.08);
+                float depthTol = max(0.08, currSpec.w * (0.08 + min(0.35, objectMotion * 4.0)));
 
                 [unroll] for (int oy = 0; oy <= 1; ++oy)
                 {
@@ -1717,6 +1883,985 @@ void CSATrousIndirect(uint3 dispatchId : SV_DispatchThreadID)
 
     rtOutA[halfPixel] = float4(blurSpec ? (sumSpec / max(1e-6, wSpecSum)) : centerSpec.rgb, centerSpec.w);
     rtOutB[halfPixel] = float4(sumGi / max(1e-6, wGiSum), centerSpec.w);
+}
+
+// ============================================================================
+// 阶段 3：几何预处理（16B 压缩顶点一次解压 + 80B 骨骼蒙皮逐帧变换 -> 标准 48B Vertex）
+//         与水面/透明玻璃混合 DXR 反射（t32）
+// ============================================================================
+
+[numthreads(64, 1, 1)]
+void CSDecompressVertices(uint3 dispatchId : SV_DispatchThreadID)
+{
+    uint vIdx = dispatchId.x;
+    if (vIdx >= rtPassParams.y) return;
+
+    uint4 w = rtGeomSrcVb.Load4(vIdx * 16u);
+    float3 pos = float3(float(w.x & 0xFFFFu), float(w.x >> 16u), float(w.y & 0xFFFFu)) * (1.0 / 65535.0);
+    float2 octEnc = float2(float((w.y >> 16u) & 0xFFu), float((w.y >> 24u) & 0xFFu)) * (2.0 / 255.0) - 1.0;
+    float3 nrm = DecodeOctNormal(octEnc);
+    float2 uv = float2(f16tof32(w.z & 0xFFFFu), f16tof32(w.z >> 16u));
+    float4 tan = float4(
+        float(w.w & 0xFFu),
+        float((w.w >> 8u) & 0xFFu),
+        float((w.w >> 16u) & 0xFFu),
+        float((w.w >> 24u) & 0xFFu)) * (2.0 / 255.0) - 1.0;
+
+    uint dstOff = vIdx * 48u;
+    rtGeomDstVb.Store3(dstOff + 0u, asuint(pos));
+    rtGeomDstVb.Store3(dstOff + 12u, asuint(nrm));
+    rtGeomDstVb.Store2(dstOff + 24u, asuint(uv));
+    rtGeomDstVb.Store4(dstOff + 32u, asuint(tan));
+}
+
+[numthreads(64, 1, 1)]
+void CSSkinVertices(uint3 dispatchId : SV_DispatchThreadID)
+{
+    uint vIdx = dispatchId.x;
+    if (vIdx >= rtPassParams.y) return;
+    uint jointCount = max(1u, rtPassParams.z);
+
+    uint srcOff = vIdx * 80u;
+    float3 inPos = asfloat(rtGeomSrcVb.Load3(srcOff + 0u));
+    float3 inNrm = asfloat(rtGeomSrcVb.Load3(srcOff + 12u));
+    float2 inUv  = asfloat(rtGeomSrcVb.Load2(srcOff + 24u));
+    float4 inTan = asfloat(rtGeomSrcVb.Load4(srcOff + 32u));
+    uint2 jPacked = rtGeomSrcVb.Load2(srcOff + 48u);
+    uint4 joints = uint4(jPacked.x & 0xFFFFu, jPacked.x >> 16u, jPacked.y & 0xFFFFu, jPacked.y >> 16u);
+    float4 weights = asfloat(rtGeomSrcVb.Load4(srcOff + 64u));
+
+    float4 row0 = 0.0, row1 = 0.0, row2 = 0.0;
+    float wTotal = 0.0;
+    [unroll] for (uint k = 0u; k < 4u; ++k)
+    {
+        float wk = weights[k];
+        if (abs(wk) < 1e-8) continue;
+        uint j = min(joints[k], jointCount - 1u);
+        uint mOff = j * 48u;
+        row0 += asfloat(rtGeomSkinPalette.Load4(mOff + 0u)) * wk;
+        row1 += asfloat(rtGeomSkinPalette.Load4(mOff + 16u)) * wk;
+        row2 += asfloat(rtGeomSkinPalette.Load4(mOff + 32u)) * wk;
+        wTotal += wk;
+    }
+    if (abs(wTotal) < 1e-6)
+    {
+        row0 = float4(1.0, 0.0, 0.0, 0.0);
+        row1 = float4(0.0, 1.0, 0.0, 0.0);
+        row2 = float4(0.0, 0.0, 1.0, 0.0);
+    }
+
+    float4 p4 = float4(inPos, 1.0);
+    float3 outPos = float3(dot(row0, p4), dot(row1, p4), dot(row2, p4));
+    float3 outNrm = SafeUnit(float3(dot(row0.xyz, inNrm), dot(row1.xyz, inNrm), dot(row2.xyz, inNrm)), inNrm);
+    float3 outTanXyz = SafeUnit(float3(dot(row0.xyz, inTan.xyz), dot(row1.xyz, inTan.xyz), dot(row2.xyz, inTan.xyz)), inTan.xyz);
+
+    uint dstOff = vIdx * 48u;
+    rtGeomDstVb.Store3(dstOff + 0u, asuint(outPos));
+    rtGeomDstVb.Store3(dstOff + 12u, asuint(outNrm));
+    rtGeomDstVb.Store2(dstOff + 24u, asuint(inUv));
+    rtGeomDstVb.Store4(dstOff + 32u, asuint(float4(outTanXyz, inTan.w)));
+}
+
+[numthreads(8, 8, 1)]
+void CSTraceTransparentReflections(uint3 dispatchId : SV_DispatchThreadID)
+{
+    int2 pixel = int2(dispatchId.xy);
+    int2 extent = int2(rtPassParams.yz);
+    if (any(pixel >= extent)) return;
+
+    int vScale = max(1, int(rtPassParams.x));
+    int2 fullExtent = int2(rtViewport.xy);
+    int2 bestFullPx = min(pixel * vScale, fullExtent - 1);
+    float transD = 1.0;
+    float2 transOctN = float2(2.0, 2.0);
+    float rough = 0.045;
+    for (int sy = 0; sy < vScale; ++sy)
+    {
+        for (int sx = 0; sx < vScale; ++sx)
+        {
+            int2 fp = min(pixel * vScale + int2(sx, sy), fullExtent - 1);
+            float4 packedSurf = rtInputB.Load(int3(fp, 0));
+            if (packedSurf.a < 0.5) continue;
+            float dSub = rtInputA.Load(int3(fp, 0)).x;
+            if (dSub < transD)
+            {
+                transD = dSub;
+                transOctN = packedSurf.xy * 2.0 - 1.0;
+                rough = max(0.045, packedSurf.z);
+                bestFullPx = fp;
+            }
+        }
+    }
+
+    if (transD >= 1.0 || any(abs(transOctN) > 1.5) || rough > rtTracingParams.w)
+    {
+        rtOutA[pixel] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    float3 viewPos = ViewPosAt(FullUv(bestFullPx), transD);
+    float viewDist = max(1e-4, -viewPos.z);
+    float3 worldPos = WorldPosFromView(viewPos);
+    float3 worldNormal = DecodeOctNormal(transOctN);
+    float3 cameraWorld = mul(rtWorldFromView, float4(0.0, 0.0, 0.0, 1.0)).xyz;
+    float3 toCam = cameraWorld - worldPos;
+    float camDist = max(1e-3, length(toCam));
+    float3 viewDir = SafeUnit(toCam, worldNormal);
+    float3 rayOrigin = worldPos + worldNormal * max(rtTracingParams.z, viewDist * 0.002);
+
+    float3 mirrorDir = reflect(-viewDir, worldNormal);
+    float2 uRis = SampleSequence2D(uint2(pixel), rtFlags.x, 7u);
+    float3 reflSum = 0.0;
+    float validHits = 0.0;
+
+    if (rough <= 0.065)
+    {
+        // 光滑镜面玻璃/平静水面：单条确定性反射光线零噪点锐利成像
+        float hitT = rtTracingParams.y;
+        float3 hitN = 0.0;
+        float4 traced = EvaluateSceneRay(rayOrigin, mirrorDir, rtTracingParams.y, rough, true, uRis.x, false, hitT, hitN);
+        if (traced.w > 0.5)
+        {
+            reflSum = clamp(traced.rgb, 0.0, 64.0);
+            validHits = 1.0;
+        }
+    }
+    else
+    {
+        // 毛玻璃/波纹粗糙水面：2 条 180° 对偶低差异受限 GGX VNDF 光线实现平滑光泽模糊且抑制 1-SPP 椒盐噪点
+        float3 tBasis, bBasis;
+        BuildOrthonormalBasis(worldNormal, tBasis, bBasis);
+        float3 vLocal = SafeUnit(float3(dot(viewDir, tBasis), dot(viewDir, bBasis), max(1e-4, dot(viewDir, worldNormal))), float3(0.0, 0.0, 1.0));
+        float lobeAlpha = min(rough, 0.24);
+        lobeAlpha *= lobeAlpha;
+        float2 u0 = SampleSequence2D(uint2(pixel), rtFlags.x, 19u);
+
+        [unroll] for (uint s = 0u; s < 2u; ++s)
+        {
+            float2 us = (s == 0u) ? u0 : frac(u0 + 0.5);
+            float3 hLocal = SampleGgxVndf(vLocal, lobeAlpha, us);
+            float3 hWorld = SafeUnit(tBasis * hLocal.x + bBasis * hLocal.y + worldNormal * hLocal.z, worldNormal);
+            float3 dir = reflect(-viewDir, hWorld);
+            if (dot(worldNormal, dir) <= 1e-3) dir = mirrorDir;
+            float hitT = rtTracingParams.y;
+            float3 hitN = 0.0;
+            float4 traced = EvaluateSceneRay(rayOrigin, dir, rtTracingParams.y, rough, true, frac(uRis.x + 0.5 * float(s)), false, hitT, hitN);
+            if (traced.w > 0.5)
+            {
+                reflSum += clamp(traced.rgb, 0.0, 64.0);
+                validHits += 1.0;
+            }
+        }
+    }
+
+    if (validHits > 0.0)
+    {
+        float roughFade = 1.0 - smoothstep(rtTracingParams.w * 0.75, rtTracingParams.w, rough);
+        float strength = max(0.0, rtStrengths.z) * roughFade;
+        rtOutA[pixel] = float4((reflSum * (1.0 / 2.0)) * (rough <= 0.065 ? 2.0 : 1.0) * strength, camDist);
+    }
+    else
+    {
+        rtOutA[pixel] = float4(0.0, 0.0, 0.0, -camDist);
+    }
+}
+
+// ============================================================================
+// 阶段 4：多局部光硬件直接光面阴影 (ReSTIR DI: Point / Spot / Rectangle Area Lights)
+//   - 64-bit RG32_UINT 紧凑蓄水池（12b lightIdx | 5b M | 15b 无符号 FP16 W, 16b uArea | 16b octN）
+//   - R11G11B10_FLOAT 直接漫反射/高光输出 + 无偏 Pairwise-MIS 空间复用
+// ============================================================================
+
+uint2 PackDiReservoir(uint lightIdx, uint mCount, bool shadowVerified, float2 uArea, float weightW, float2 octN)
+{
+    uint wHalf = f32tof16(clamp(weightW, 0.0, 4096.0)) & 0x7FFFu;
+    uint vBit = shadowVerified ? (1u << 16u) : 0u;
+    uint x = (min(lightIdx, 0xFFFu)) | (min(mCount, 0xFu) << 12u) | vBit | (wHalf << 17u);
+    uint ux = min(255u, uint(round(saturate(uArea.x) * 255.0)));
+    uint uy = min(255u, uint(round(saturate(uArea.y) * 255.0)));
+    uint nx = min(255u, uint(round(saturate(octN.x * 0.5 + 0.5) * 255.0)));
+    uint ny = min(255u, uint(round(saturate(octN.y * 0.5 + 0.5) * 255.0)));
+    uint y = ux | (uy << 8u) | (nx << 16u) | (ny << 24u);
+    return uint2(x, y);
+}
+
+void UnpackDiReservoir(uint2 packed, out uint lightIdx, out uint mCount, out bool shadowVerified, out float2 uArea, out float weightW, out float2 octN)
+{
+    lightIdx = packed.x & 0xFFFu;
+    mCount = (packed.x >> 12u) & 0xFu;
+    shadowVerified = ((packed.x >> 16u) & 1u) != 0u;
+    weightW = f16tof32((packed.x >> 17u) & 0x7FFFu);
+    if (!isfinite(weightW) || weightW < 0.0) weightW = 0.0;
+    uArea = float2(float(packed.y & 0xFFu), float((packed.y >> 8u) & 0xFFu)) * (1.0 / 255.0);
+    octN = float2(float((packed.y >> 16u) & 0xFFu), float((packed.y >> 24u) & 0xFFu)) * (2.0 / 255.0) - 1.0;
+}
+
+float LinearViewDistAt(int2 fullPx)
+{
+    float d = sceneDepth.Load(int3(fullPx, 0));
+    return (d < 1.0) ? max(1e-4, -ViewPosAt(FullUv(fullPx), d).z) : 0.0;
+}
+
+// 将 4x4 八面体法线 (8 bit) 与 3-bit 对数方差档位打包进 [0..2047] 整数（IEEE-754 FP16 尾数 100% 精确无损，省去第 3 张蓄水池缓冲）
+float PackDiSpecMeta11(float2 octN, float varEst)
+{
+    uint nx = min(15u, uint(round(saturate(octN.x * 0.5 + 0.5) * 15.0)));
+    uint ny = min(15u, uint(round(saturate(octN.y * 0.5 + 0.5) * 15.0)));
+    float logTier = clamp(log2(max(varEst, 0.015) / 0.015), 0.0, 7.0);
+    uint vt = min(7u, uint(round(logTier)));
+    return float(nx | (ny << 4u) | (vt << 8u));
+}
+
+void UnpackDiSpecMeta11(float encoded, out float2 octN, out float varEst)
+{
+    uint code11 = uint(round(clamp(encoded, 0.0, 2047.0)));
+    octN = float2(float(code11 & 15u), float((code11 >> 4u) & 15u)) * (2.0 / 15.0) - 1.0;
+    varEst = 0.015 * exp2(float((code11 >> 8u) & 7u));
+}
+
+bool EvaluatePolymorphicLightSample(uint lightIdx, float2 uArea, float3 worldPos, float3 N, float3 V,
+    float3 albedo, float metal, float rough,
+    out float3 outDiffDemod, out float3 outSpecDemod, out float outTargetPdf,
+    out float3 outToLight, out float outDist)
+{
+    outDiffDemod = 0.0;
+    outSpecDemod = 0.0;
+    outTargetPdf = 0.0;
+    outToLight = float3(0.0, 1.0, 0.0);
+    outDist = 0.0;
+
+    uint polyCount = rtExtraFlags.y >> 16u;
+    if (lightIdx >= polyCount) return false;
+
+    RTPolymorphicLight L = rtLights[lightIdx];
+    uint lType = uint(round(L.radianceType.w));
+    float3 leAtten = 0.0;
+
+    if (lType <= 1u)
+    {
+        float3 centerDelta = L.posRadius.xyz - worldPos;
+        float centerSq = dot(centerDelta, centerDelta);
+        float range = max(0.05, L.posRadius.w);
+        if (centerSq >= range * range) return false;
+
+        float centerDist = sqrt(max(centerSq, 1e-6));
+        float3 centerDir = centerDelta / centerDist;
+        float softR = min(max(0.0, L.dirSoftRadius.w), centerDist * 0.35);
+        float3 lt, lb;
+        BuildOrthonormalBasis(centerDir, lt, lb);
+        float diskR = sqrt(saturate(uArea.x)) * softR;
+        float diskPhi = 2.0 * Pi * uArea.y;
+        float3 samplePos = L.posRadius.xyz + (lt * cos(diskPhi) + lb * sin(diskPhi)) * diskR;
+
+        float3 delta = samplePos - worldPos;
+        float distSq = max(dot(delta, delta), 1e-5);
+        outDist = sqrt(distSq);
+        outToLight = delta / outDist;
+
+        float ratio = centerSq / (range * range);
+        float win = saturate(1.0 - ratio * ratio);
+        float atten = (win * win) / max(centerSq, 0.0025);
+        if (lType == 1u)
+        {
+            float cosAng = dot(-centerDir, L.dirSoftRadius.xyz);
+            float innerC = L.aux0.x;
+            float outerC = L.aux0.y;
+            float cone = saturate((cosAng - outerC) / max(innerC - outerC, 1e-6));
+            atten *= (innerC > outerC) ? (cone * cone * (3.0 - 2.0 * cone)) : step(outerC, cosAng);
+        }
+        if (atten <= 1e-7) return false;
+        leAtten = L.radianceType.rgb * atten;
+    }
+    else
+    {
+        float3 halfU = L.dirSoftRadius.xyz;
+        float area = L.dirSoftRadius.w;
+        float3 halfV = L.aux0.xyz;
+        float3 emitN = SafeUnit(cross(halfU, halfV), float3(0.0, 0.0, 1.0));
+        if (dot(emitN, worldPos - L.posRadius.xyz) <= 0.0) return false;
+
+        float2 q = saturate(uArea) * 2.0 - 1.0;
+        float3 samplePos = L.posRadius.xyz + halfU * q.x + halfV * q.y;
+        float3 delta = samplePos - worldPos;
+        float distSq = max(dot(delta, delta), 1e-4);
+        outDist = sqrt(distSq);
+        outToLight = delta / outDist;
+        float emitCos = saturate(dot(emitN, -outToLight));
+        if (emitCos <= 1e-5) return false;
+        leAtten = L.radianceType.rgb * (area * emitCos / distSq);
+    }
+
+    float nl = saturate(dot(N, outToLight));
+    if (nl <= 1e-5) return false;
+
+    float nv = max(saturate(dot(N, V)), 1e-4);
+    float3 H = SafeUnit(V + outToLight, N);
+    float nh = saturate(dot(N, H));
+    float vh = saturate(dot(V, H));
+    float om = 1.0 - vh;
+    float om2 = om * om;
+    float om5 = om2 * om2 * om;
+
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), albedo, metal);
+    float3 fresnel = f0 + (1.0 - f0) * om5;
+    float fDielectric = 0.04 + 0.96 * om5;
+
+    float alpha = max(0.045, rough);
+    alpha = alpha * alpha;
+    float a2 = max(1e-6, alpha * alpha);
+    float divisor = nh * nh * (a2 - 1.0) + 1.0;
+    float D = a2 / max(Pi * divisor * divisor, 1e-12);
+    float visG = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 1e-8);
+
+    float3 specFull = D * visG * fresnel * nl * leAtten;
+    float3 specTint = lerp(float3(1.0, 1.0, 1.0), max(albedo, 0.02), metal);
+    outSpecDemod = specFull / specTint;
+    outDiffDemod = ((1.0 - fDielectric) / Pi) * nl * leAtten;
+
+    float3 fullContrib = outDiffDemod * albedo * (1.0 - metal) + specFull;
+    outTargetPdf = Luminance(fullContrib);
+    return outTargetPdf > 1e-7;
+}
+
+[numthreads(8, 8, 1)]
+void CSRestirDiTemporal(uint3 dispatchId : SV_DispatchThreadID)
+{
+    int cbStep = max(1, int(rtPassParams.x));
+    int2 extent = int2(rtPassParams.yz);
+    int parity = (cbStep > 1) ? int((dispatchId.y + rtFlags.x) & 1u) : 0;
+    int2 pixel = int2(int(dispatchId.x) * cbStep + parity, int(dispatchId.y));
+    if (any(pixel >= extent)) return;
+
+    uint polyCount = rtExtraFlags.y >> 16u;
+    int2 gPx = VisToFullPixel(pixel, rtFlags.x);
+    float depth = sceneDepth.Load(int3(gPx, 0));
+    if (depth >= 1.0 || polyCount == 0u)
+    {
+        rtReservoirOut[pixel] = uint2(0u, 0u);
+        return;
+    }
+
+    float4 mat = sceneMaterial.Load(int3(gPx, 0));
+    if (mat.a < 0.0)
+    {
+        rtReservoirOut[pixel] = uint2(0u, 0u);
+        return;
+    }
+
+    uint code = uint(round(max(0.0, mat.a)));
+    float metal = float(code / 32u) / 31.0;
+    float rough = max(0.045, float(code % 32u) / 31.0);
+    float3 albedo = max(mat.rgb, 0.02);
+
+    float3 viewPos = ViewPosAt(FullUv(gPx), depth);
+    float viewDist = max(1e-4, -viewPos.z);
+    float3 worldPos = WorldPosFromView(viewPos);
+    float2 currOctN = sceneNormal.Load(int3(gPx, 0));
+    float3 N = DecodeOctNormal(currOctN);
+    float3 cameraWorld = mul(rtWorldFromView, float4(0.0, 0.0, 0.0, 1.0)).xyz;
+    float3 V = SafeUnit(cameraWorld - worldPos, N);
+    float3 rayOrigin = worldPos + N * max(rtTracingParams.z, viewDist * 0.0015);
+
+    const uint kMaxStratified = 6u;
+    bool enumerateAll = (polyCount <= kMaxStratified);
+    uint candCount = enumerateAll ? polyCount : kMaxStratified;
+    uint chosenLight = 0u;
+    float2 chosenUv = float2(0.5, 0.5);
+    float chosenPdf = 0.0;
+    float3 chosenDir = float3(0.0, 1.0, 0.0);
+    float chosenDist = 0.0;
+    float wSum = 0.0;
+    bool chosenVerified = false;
+
+    uint baseHash = HashPixel(uint2(pixel), rtFlags.x * 131u + 17u);
+    float rng = float(baseHash & 0xFFFFu) / 65536.0;
+
+    [loop] for (uint c = 0u; c < candCount; ++c)
+    {
+        float2 uPick = SampleSequence2D(uint2(pixel), rtFlags.x, 12u + c * 2u);
+        float2 uArea = SampleSequence2D(uint2(pixel), rtFlags.x, 13u + c * 2u);
+        uint lIdx = enumerateAll
+            ? c
+            : min(polyCount - 1u, uint(frac(uPick.x + float(c) * (1.0 / float(kMaxStratified))) * float(polyCount)));
+
+        float3 dDemod, sDemod, lDir;
+        float tPdf, lDist;
+        if (EvaluatePolymorphicLightSample(lIdx, uArea, worldPos, N, V, albedo, metal, rough,
+                                           dDemod, sDemod, tPdf, lDir, lDist))
+        {
+            float wRis = enumerateAll ? tPdf : (tPdf * (float(polyCount) / float(kMaxStratified)));
+            wSum += wRis;
+            rng = frac(rng * 1.6180339 + uPick.y);
+            if (rng * wSum < wRis)
+            {
+                chosenLight = lIdx;
+                chosenUv = uArea;
+                chosenPdf = tPdf;
+                chosenDir = lDir;
+                chosenDist = lDist;
+            }
+        }
+    }
+
+    float weightW = (chosenPdf > 1e-7) ? (wSum / chosenPdf) : 0.0;
+    // 初始候选可见性检测：阻断墙后强光源污染蓄水池，并标记已通过本帧原点遮挡验证以避免空间阶段重复追踪同一条阴影射线
+    if (weightW > 0.0 && chosenDist > 0.004)
+    {
+        bool blocked = TraceAnyHitShadow(rayOrigin, chosenDir, max(0.003, chosenDist - 0.012));
+        if (blocked && rtStrengths.x >= 0.999)
+        {
+            weightW = 0.0;
+            chosenPdf = 0.0;
+        }
+        else if (!blocked)
+        {
+            chosenVerified = true;
+        }
+    }
+    // 即使候选被遮挡 (weightW == 0)，有效表面仍记录 M = 1 次规范抽样，使空域/时域半影边界无偏
+    uint mCount = 1u;
+    wSum = chosenPdf * weightW;
+
+    // 时域蓄水池复用（结合逐物体运动矢量 sceneVelocity 与历史深度 diDiffHistory[prevDi].w）
+    if ((uint(round(rtTemporalParams.y)) & 4u) != 0u)
+    {
+        float2 currUv = FullUv(gPx);
+        float4 prevClip = mul(rtPreviousClipFromWorld, float4(worldPos, 1.0));
+        bool camUvOk = (prevClip.w > 1e-6);
+        float2 camPrevUv = camUvOk ? (prevClip.xy / prevClip.w * float2(0.5, -0.5) + 0.5) : currUv;
+        float2 objVel = sceneVelocity.Load(int3(gPx, 0));
+        bool hasObjVel = all(abs(objVel) <= 1.5);
+        float2 prevUv = hasObjVel ? (currUv + objVel) : camPrevUv;
+        float objMotion = (hasObjVel && camUvOk) ? length(prevUv - camPrevUv) : 0.0;
+
+        if ((hasObjVel || camUvOk) && all(prevUv >= 0.0) && all(prevUv < 1.0))
+        {
+            int visScaleT = max(1, int(rtExtraFlags.z));
+            int2 prevSubT = VisSubOffset(visScaleT, rtFlags.x - 1u);
+            int2 prevPx = clamp(int2(round(prevUv * float2(extent) - (float2(prevSubT) + 0.5) / float(visScaleT))), int2(0, 0), extent - 1);
+            uint pLight, pM;
+            bool pVerifiedDummy;
+            float2 pArea, pOctN;
+            float pW;
+            UnpackDiReservoir(rtReservoirIn.Load(int3(prevPx, 0)), pLight, pM, pVerifiedDummy, pArea, pW, pOctN);
+            float pZ = rtInputA.Load(int3(prevPx, 0)).w;
+            float depthTol = max(0.06, viewDist * (0.06 + min(0.35, objMotion * 4.0)));
+            if (pM > 0u && pZ > 0.0 && abs(pZ - viewDist) <= depthTol && dot(N, DecodeOctNormal(pOctN)) >= 0.80)
+            {
+                if (pW > 0.0 && pLight < polyCount)
+                {
+                    uint clampedPM = min(pM, 12u);
+                    float3 dDemodP, sDemodP, lDirP;
+                    float tPdfP = 0.0, lDistP = 0.0;
+                    if (EvaluatePolymorphicLightSample(pLight, pArea, worldPos, N, V, albedo, metal, rough,
+                                                       dDemodP, sDemodP, tPdfP, lDirP, lDistP))
+                    {
+                        float wPrev = tPdfP * pW * float(clampedPM);
+                        wSum += wPrev;
+                        mCount += clampedPM;
+                        rng = frac(rng * 1.6180339 + 0.4179);
+                        if (wPrev > 0.0 && rng * wSum < wPrev)
+                        {
+                            chosenLight = pLight;
+                            chosenUv = pArea;
+                            chosenPdf = tPdfP;
+                            chosenVerified = false;
+                        }
+                    }
+                }
+                else
+                {
+                    mCount += min(pM, 3u);
+                }
+            }
+        }
+    }
+
+    float finalW = (chosenPdf > 1e-7 && mCount > 0u) ? min(wSum / (float(mCount) * chosenPdf), 4096.0) : 0.0;
+    uint packedM = min(max(1u, mCount), 15u);
+    rtReservoirOut[pixel] = PackDiReservoir(chosenLight, packedM, chosenVerified && (finalW > 0.0), chosenUv, finalW, currOctN);
+}
+
+[numthreads(8, 8, 1)]
+void CSRestirDiSpatial(uint3 dispatchId : SV_DispatchThreadID)
+{
+    int cbStep = max(1, int(rtPassParams.x));
+    int2 extent = int2(rtPassParams.yz);
+    int parity = (cbStep > 1) ? int((dispatchId.y + rtFlags.x) & 1u) : 0;
+    int2 pixel = int2(int(dispatchId.x) * cbStep + parity, int(dispatchId.y));
+    if (any(pixel >= extent)) return;
+
+    uint polyCount = rtExtraFlags.y >> 16u;
+    int2 gPx = VisToFullPixel(pixel, rtFlags.x);
+    float depth = sceneDepth.Load(int3(gPx, 0));
+    if (depth >= 1.0 || polyCount == 0u)
+    {
+        rtReservoirOut[pixel] = uint2(0u, 0u);
+        rtOutA[pixel] = 0.0;
+        rtOutB[pixel] = 0.0;
+        return;
+    }
+
+    float4 mat = sceneMaterial.Load(int3(gPx, 0));
+    if (mat.a < 0.0)
+    {
+        rtReservoirOut[pixel] = uint2(0u, 0u);
+        rtOutA[pixel] = 0.0;
+        rtOutB[pixel] = 0.0;
+        return;
+    }
+
+    uint code = uint(round(max(0.0, mat.a)));
+    float metal = float(code / 32u) / 31.0;
+    float rough = max(0.045, float(code % 32u) / 31.0);
+    float3 albedo = max(mat.rgb, 0.02);
+
+    float3 viewPos = ViewPosAt(FullUv(gPx), depth);
+    float viewDist = max(1e-4, -viewPos.z);
+    float3 worldPos = WorldPosFromView(viewPos);
+    float2 currOctN = sceneNormal.Load(int3(gPx, 0));
+    float3 N = DecodeOctNormal(currOctN);
+    float3 cameraWorld = mul(rtWorldFromView, float4(0.0, 0.0, 0.0, 1.0)).xyz;
+    float3 V = SafeUnit(cameraWorld - worldPos, N);
+    float3 rayOrigin = worldPos + N * max(rtTracingParams.z, viewDist * 0.0015);
+
+    uint selfLight, selfM;
+    bool selfVerified;
+    float2 selfUv, selfOctN;
+    float selfW;
+    UnpackDiReservoir(rtReservoirIn.Load(int3(pixel, 0)), selfLight, selfM, selfVerified, selfUv, selfW, selfOctN);
+    selfM = max(1u, selfM);
+
+    float3 selfDiff = 0.0, selfSpec = 0.0, selfDir = float3(0.0, 1.0, 0.0);
+    float selfPdf = 0.0, selfDist = 0.0;
+    if (selfW > 0.0 && selfLight < polyCount)
+    {
+        if (!EvaluatePolymorphicLightSample(selfLight, selfUv, worldPos, N, V, albedo, metal, rough,
+                                            selfDiff, selfSpec, selfPdf, selfDir, selfDist))
+        {
+            selfW = 0.0;
+            selfPdf = 0.0;
+            selfVerified = false;
+        }
+    }
+    else
+    {
+        selfW = 0.0;
+        selfVerified = false;
+    }
+
+    float2 uSpatial = SampleSequence2D(uint2(pixel), rtFlags.x, 30u);
+    float theta0 = uSpatial.x * (2.0 * Pi);
+    float rng = uSpatial.y;
+    static const float SpatialRadii[2] = { 3.5, 8.5 };
+
+    // 2 邻域黄金角对偶旋转空域复用（跨帧时域复合等效 >1000 空域样本，较 4 邻域削减 50% BRDF 求值且缓存命中翻倍）
+    int2 gQCoords[2];
+    float3 qWorldPositions[2];
+    float4 qMats[2];
+    uint2 qPacked[2];
+    bool qGeomOk[2];
+    uint validK = 0u;
+    float geomDepthTol = max(0.06, viewDist * 0.08);
+
+    [unroll] for (uint k = 0u; k < 2u; ++k)
+    {
+        float ang = theta0 + float(k) * 2.3999632;
+        int2 q = pixel + int2(round(float2(cos(ang), sin(ang)) * SpatialRadii[k]));
+        if (cbStep > 1 && q.y >= 0 && q.y < extent.y)
+        {
+            int qParity = int((uint(q.y) + rtFlags.x) & 1u);
+            q.x = (q.x & ~1) + qParity;
+        }
+        gQCoords[k] = int2(0, 0);
+        qWorldPositions[k] = 0.0;
+        qMats[k] = 0.0;
+        qPacked[k] = uint2(0u, 0u);
+        qGeomOk[k] = false;
+        if (any(q < 0) || any(q >= extent) || all(q == pixel)) continue;
+
+        int2 gQ = VisToFullPixel(q, rtFlags.x);
+        float dQ = sceneDepth.Load(int3(gQ, 0));
+        if (dQ >= 1.0) continue;
+        float4 qMat = sceneMaterial.Load(int3(gQ, 0));
+        if (qMat.a < 0.0) continue;
+
+        uint2 pk = rtReservoirIn.Load(int3(q, 0));
+        uint qLight, qM;
+        bool qVer;
+        float2 qArea, qOctN;
+        float qW;
+        UnpackDiReservoir(pk, qLight, qM, qVer, qArea, qW, qOctN);
+        if (qM == 0u) continue;
+
+        float3 qViewPos = ViewPosAt(FullUv(gQ), dQ);
+        float qZ = max(1e-4, -qViewPos.z);
+        if (abs(qZ - viewDist) > geomDepthTol || dot(N, DecodeOctNormal(qOctN)) < 0.82) continue;
+
+        gQCoords[k] = gQ;
+        qWorldPositions[k] = WorldPosFromView(qViewPos);
+        qMats[k] = qMat;
+        qPacked[k] = pk;
+        qGeomOk[k] = true;
+        validK += 1u;
+    }
+
+    uint chosenLight = selfLight;
+    float2 chosenUv = selfUv;
+    float chosenPdf = selfPdf;
+    float3 chosenDiff = selfDiff;
+    float3 chosenSpec = selfSpec;
+    float3 chosenDir = selfDir;
+    float chosenDist = selfDist;
+    bool chosenVerified = selfVerified;
+    float wTotal = selfPdf * selfW;
+    uint sumValidM = 0u;
+
+    if (validK > 0u)
+    {
+        float mSelfSum = 0.0;
+        float nbrWSum = 0.0;
+        uint nbrLight = 0u;
+        float2 nbrUv = float2(0.5, 0.5);
+        float nbrPdf = 0.0, nbrDist = 0.0;
+        float3 nbrDiff = 0.0, nbrSpec = 0.0, nbrDir = float3(0.0, 1.0, 0.0);
+
+        [unroll] for (uint k = 0u; k < 2u; ++k)
+        {
+            if (!qGeomOk[k]) continue;
+
+            uint qLight, qM;
+            bool qVer;
+            float2 qArea, qOctN;
+            float qW;
+            UnpackDiReservoir(qPacked[k], qLight, qM, qVer, qArea, qW, qOctN);
+            uint qMc = (qW > 0.0) ? min(qM, 6u) : 1u;
+            sumValidM += qMc;
+
+            float4 qMat = qMats[k];
+            uint qCode = uint(round(max(0.0, qMat.a)));
+            float qMetal = float(qCode / 32u) / 31.0;
+            float qRough = max(0.045, float(qCode % 32u) / 31.0);
+            float3 qAlbedo = max(qMat.rgb, 0.02);
+            float3 qWorldPos = qWorldPositions[k];
+            float3 qN = DecodeOctNormal(qOctN);
+            float3 qV = SafeUnit(cameraWorld - qWorldPos, qN);
+
+            if (selfW > 0.0 && selfPdf > 1e-7)
+            {
+                float3 dDummy, sDummy, dirDummy;
+                float tPdfSelfAtQ = 0.0, distDummy = 0.0;
+                EvaluatePolymorphicLightSample(selfLight, selfUv, qWorldPos, qN, qV, qAlbedo, qMetal, qRough,
+                                               dDummy, sDummy, tPdfSelfAtQ, dirDummy, distDummy);
+                mSelfSum += (float(selfM) * selfPdf)
+                    / max(float(validK * qMc) * tPdfSelfAtQ + float(selfM) * selfPdf, 1e-12);
+            }
+
+            if (qW > 0.0 && qLight < polyCount)
+            {
+                float3 dDemodQ = 0.0, sDemodQ = 0.0, lDirQ = float3(0.0, 1.0, 0.0);
+                float tPdfQAtP = 0.0, lDistQ = 0.0;
+                if (EvaluatePolymorphicLightSample(qLight, qArea, worldPos, N, V, albedo, metal, rough,
+                                                   dDemodQ, sDemodQ, tPdfQAtP, lDirQ, lDistQ) && tPdfQAtP > 1e-7)
+                {
+                    float3 dDummyQ, sDummyQ, dirDummyQ;
+                    float tPdfQAtQ = 0.0, distDummyQ = 0.0;
+                    EvaluatePolymorphicLightSample(qLight, qArea, qWorldPos, qN, qV, qAlbedo, qMetal, qRough,
+                                                   dDummyQ, sDummyQ, tPdfQAtQ, dirDummyQ, distDummyQ);
+                    float mNbr = (float(qMc) * tPdfQAtQ)
+                        / max(float(validK * qMc) * tPdfQAtQ + float(selfM) * tPdfQAtP, 1e-12);
+                    float wNbr = mNbr * tPdfQAtP * qW;
+                    nbrWSum += wNbr;
+                    rng = frac(rng * 1.6180339 + 0.5917);
+                    if (wNbr > 0.0 && rng * nbrWSum < wNbr)
+                    {
+                        nbrLight = qLight;
+                        nbrUv = qArea;
+                        nbrPdf = tPdfQAtP;
+                        nbrDiff = dDemodQ;
+                        nbrSpec = sDemodQ;
+                        nbrDir = lDirQ;
+                        nbrDist = lDistQ;
+                    }
+                }
+            }
+        }
+
+        float wSelf = (selfW > 0.0 && selfPdf > 1e-7) ? ((mSelfSum / float(validK)) * selfPdf * selfW) : 0.0;
+        wTotal = wSelf + nbrWSum;
+        rng = frac(rng * 1.6180339 + 0.2718);
+        if (nbrWSum > 0.0 && rng * max(wTotal, 1e-12) >= wSelf)
+        {
+            chosenLight = nbrLight;
+            chosenUv = nbrUv;
+            chosenPdf = nbrPdf;
+            chosenDiff = nbrDiff;
+            chosenSpec = nbrSpec;
+            chosenDir = nbrDir;
+            chosenDist = nbrDist;
+            chosenVerified = false;
+        }
+    }
+
+    float finalW = (chosenPdf > 1e-7 && wTotal > 0.0) ? min(wTotal / chosenPdf, 4096.0) : 0.0;
+    float3 outDiff = 0.0;
+    float3 outSpec = 0.0;
+
+    if (finalW > 0.0 && chosenDist > 0.004)
+    {
+        // 若当前胜出样本已是本像素本帧通过原点可见性验证的初始候选，零误差跳过第二次重复阴影光线
+        bool occluded = chosenVerified ? false : TraceAnyHitShadow(rayOrigin, chosenDir, max(0.003, chosenDist - 0.012));
+        float vis = occluded ? (1.0 - saturate(rtStrengths.x)) : 1.0;
+        if (occluded && rtStrengths.x >= 0.999)
+            finalW = 0.0;
+        else if (!occluded)
+            chosenVerified = true;
+        if (vis > 0.0)
+        {
+            outDiff = min(chosenDiff * (finalW * vis), 64.0);
+            outSpec = min(chosenSpec * (finalW * vis), 64.0);
+        }
+    }
+
+    uint packedM = min(selfM + sumValidM, 15u);
+    rtReservoirOut[pixel] = PackDiReservoir(chosenLight, packedM, false, chosenUv, finalW, currOctN);
+    rtOutA[pixel] = float4(outDiff, 0.0);
+    rtOutB[pixel] = float4(outSpec, 0.0);
+}
+
+[numthreads(8, 8, 1)]
+void CSRestirDiDenoise(uint3 dispatchId : SV_DispatchThreadID)
+{
+    int2 pixel = int2(dispatchId.xy);
+    int2 extent = int2(rtPassParams.yz);
+    if (any(pixel >= extent)) return;
+
+    // passSubIdx == 0: 棋盘格 4 邻域重建 + 时域方差裁剪累积（双缓冲蓄水池零依赖，法线与方差无损打包至 diSpecHistory.w）
+    if (rtPassParams.w == 0u)
+    {
+        int cbStep = max(1, int(rtPassParams.x));
+        int2 gPx = VisToFullPixel(pixel, rtFlags.x);
+        float depth = sceneDepth.Load(int3(gPx, 0));
+        if (depth >= 1.0 || sceneMaterial.Load(int3(gPx, 0)).a < 0.0)
+        {
+            rtOutA[pixel] = 0.0;
+            rtOutB[pixel] = 0.0;
+            return;
+        }
+
+        float3 viewPos = ViewPosAt(FullUv(gPx), depth);
+        float viewDist = max(1e-4, -viewPos.z);
+        float3 worldPos = WorldPosFromView(viewPos);
+        float2 currOctN = sceneNormal.Load(int3(gPx, 0));
+        float3 currN = DecodeOctNormal(currOctN);
+
+        bool isActivePx = (cbStep <= 1) || (((uint(pixel.x) + uint(pixel.y) + rtFlags.x) & 1u) == 0u);
+        float3 currDiff = 0.0;
+        float3 currSpec = 0.0;
+        float geomTol = max(0.06, viewDist * 0.08);
+
+        if (isActivePx)
+        {
+            currDiff = rtInputA.Load(int3(pixel, 0)).rgb;
+            currSpec = rtInputB.Load(int3(pixel, 0)).rgb;
+        }
+        else
+        {
+            // 非活跃棋盘格像素：四正交紧邻像素 100% 均为本帧刚完成追踪的活跃像素，执行双边保边内插
+            static const int2 Card4[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+            float cwSum = 0.0;
+            [unroll] for (uint c = 0u; c < 4u; ++c)
+            {
+                int2 cq = clamp(pixel + Card4[c], int2(0, 0), extent - 1);
+                if (((uint(cq.x) + uint(cq.y) + rtFlags.x) & 1u) != 0u) continue;
+                int2 gCq = VisToFullPixel(cq, rtFlags.x);
+                float cqZ = LinearViewDistAt(gCq);
+                if (cqZ <= 0.0 || abs(cqZ - viewDist) > geomTol) continue;
+                float cosCq = saturate(dot(currN, DecodeOctNormal(sceneNormal.Load(int3(gCq, 0)))));
+                if (cosCq < 0.78) continue;
+                float cw = exp(-abs(cqZ - viewDist) / max(0.02, viewDist * 0.025)) * (cosCq * cosCq * cosCq * cosCq);
+                currDiff += rtInputA.Load(int3(cq, 0)).rgb * cw;
+                currSpec += rtInputB.Load(int3(cq, 0)).rgb * cw;
+                cwSum += cw;
+            }
+            if (cwSum > 1e-5)
+            {
+                currDiff /= cwSum;
+                currSpec /= cwSum;
+            }
+        }
+
+        float3 dM1 = 0.0, dM2 = 0.0, sM1 = 0.0, sM2 = 0.0;
+        float boxW = 0.0;
+        [unroll] for (int dy = -1; dy <= 1; ++dy)
+        {
+            [unroll] for (int dx = -1; dx <= 1; ++dx)
+            {
+                int2 q = clamp(pixel + int2(dx, dy), int2(0, 0), extent - 1);
+                if (cbStep > 1 && (((uint(q.x) + uint(q.y) + rtFlags.x) & 1u) != 0u)) continue;
+                float qZ = LinearViewDistAt(VisToFullPixel(q, rtFlags.x));
+                if (qZ <= 0.0 || abs(qZ - viewDist) > geomTol) continue;
+                float3 qDc = CompressSpecHdr(rtInputA.Load(int3(q, 0)).rgb);
+                float3 qSc = CompressSpecHdr(rtInputB.Load(int3(q, 0)).rgb);
+                dM1 += qDc; dM2 += qDc * qDc;
+                sM1 += qSc; sM2 += qSc * qSc;
+                boxW += 1.0;
+            }
+        }
+        if (boxW < 0.5)
+        {
+            dM1 = CompressSpecHdr(currDiff); dM2 = dM1 * dM1;
+            sM1 = CompressSpecHdr(currSpec); sM2 = sM1 * sM1;
+            boxW = 1.0;
+        }
+        else
+        {
+            dM1 /= boxW; dM2 /= boxW;
+            sM1 /= boxW; sM2 /= boxW;
+        }
+        float3 dStd = sqrt(max(0.0, dM2 - dM1 * dM1));
+        float3 sStd = sqrt(max(0.0, sM2 - sM1 * sM1));
+        float varEst = max(Luminance(dStd), Luminance(sStd));
+
+        float3 accumDiff = currDiff;
+        float3 accumSpec = currSpec;
+
+        if ((uint(round(rtTemporalParams.y)) & 4u) != 0u)
+        {
+            float2 currUv = FullUv(gPx);
+            float4 prevClip = mul(rtPreviousClipFromWorld, float4(worldPos, 1.0));
+            bool camUvOk = (prevClip.w > 1e-6);
+            float2 camPrevUv = camUvOk ? (prevClip.xy / prevClip.w * float2(0.5, -0.5) + 0.5) : currUv;
+            float2 objVel = sceneVelocity.Load(int3(gPx, 0));
+            bool hasObjVel = all(abs(objVel) <= 1.5);
+            float2 prevUv = hasObjVel ? (currUv + objVel) : camPrevUv;
+            float objMotion = (hasObjVel && camUvOk) ? length(prevUv - camPrevUv) : 0.0;
+
+            if ((hasObjVel || camUvOk) && all(prevUv >= 0.0) && all(prevUv < 1.0))
+            {
+                int visScaleD = max(1, int(rtExtraFlags.z));
+                int2 prevSubD = VisSubOffset(visScaleD, rtFlags.x - 1u);
+                float2 prevTexel = prevUv * float2(extent) - (float2(prevSubD) + 0.5) / float(visScaleD);
+                int2 baseTc = int2(floor(prevTexel));
+                float2 f = frac(prevTexel);
+                float3 hDiff = 0.0, hSpec = 0.0;
+                float wSum = 0.0;
+                float depthTol = max(0.06, viewDist * (0.06 + min(0.35, objMotion * 4.0)));
+
+                [unroll] for (int oy = 0; oy <= 1; ++oy)
+                {
+                    [unroll] for (int ox = 0; ox <= 1; ++ox)
+                    {
+                        float bw = (ox == 0 ? 1.0 - f.x : f.x) * (oy == 0 ? 1.0 - f.y : f.y);
+                        if (bw < 1e-4) continue;
+                        int2 tc = clamp(baseTc + int2(ox, oy), int2(0, 0), extent - 1);
+                        float4 pD = rtInputC.Load(int3(tc, 0));
+                        float refZ = pD.w;
+                        if (refZ <= 0.0 || abs(refZ - viewDist) > depthTol) continue;
+                        float4 pS = rtInputD.Load(int3(tc, 0));
+                        float2 prevOctN; float dummyVar;
+                        UnpackDiSpecMeta11(pS.w, prevOctN, dummyVar);
+                        if (dot(currN, DecodeOctNormal(prevOctN)) < 0.72) continue;
+                        hDiff += pD.rgb * bw;
+                        hSpec += pS.rgb * bw;
+                        wSum += bw;
+                    }
+                }
+                if (wSum > 0.05)
+                {
+                    float sigmaMul = isActivePx ? 1.65 : 1.95;
+                    float3 prevDc = clamp(CompressSpecHdr(hDiff / wSum), dM1 - sigmaMul * dStd, dM1 + sigmaMul * dStd);
+                    float3 prevSc = clamp(CompressSpecHdr(hSpec / wSum), sM1 - sigmaMul * sStd, sM1 + sigmaMul * sStd);
+                    float baseBlend = isActivePx ? (rtTemporalParams.x * 0.94) : (rtTemporalParams.x * 0.98);
+                    float blend = clamp(baseBlend, 0.0, isActivePx ? 0.88 : 0.91);
+                    accumDiff = clamp(ExpandSpecHdr(lerp(CompressSpecHdr(currDiff), prevDc, blend)), 0.0, 64.0);
+                    accumSpec = clamp(ExpandSpecHdr(lerp(CompressSpecHdr(currSpec), prevSc, blend)), 0.0, 64.0);
+                }
+            }
+        }
+
+        rtOutA[pixel] = float4(accumDiff, viewDist);
+        rtOutB[pixel] = float4(accumSpec, PackDiSpecMeta11(currOctN, max(1e-4, varEst)));
+        return;
+    }
+
+    // passSubIdx == 1: 9-Tap 紧致各向同性保边空间降噪（从 diSpecHistory.w 单次加载同时解包高光、法线与方差，零 t19 额外带宽！）
+    float4 cDiff = rtInputA.Load(int3(pixel, 0));
+    float centerZ = cDiff.w;
+    if (centerZ <= 0.0)
+    {
+        rtOutA[pixel] = 0.0;
+        rtOutB[pixel] = 0.0;
+        return;
+    }
+
+    float4 cSpec = rtInputB.Load(int3(pixel, 0));
+    float2 cOctN; float varMetric;
+    UnpackDiSpecMeta11(cSpec.w, cOctN, varMetric);
+    int2 gCenter = VisToFullPixel(pixel, rtFlags.x);
+    float3 centerN = DecodeOctNormal(sceneNormal.Load(int3(gCenter, 0)));
+    float4 mat = sceneMaterial.Load(int3(gCenter, 0));
+    uint code = uint(round(max(0.0, mat.a)));
+    float rough = max(0.045, float(code % 32u) / 31.0);
+
+    float invSigmaZ = 1.0 / max(0.03, centerZ * 0.02);
+    float invSigmaDiffL = 1.0 / max(0.08, 4.0 * varMetric);
+    float invSigmaSpecL = 1.0 / max(0.05, (0.6 + 4.0 * rough) * varMetric);
+    bool blurSpec = rough > 0.075;
+
+    static const int2 Kernel8[8] = {
+        int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1),
+        int2(-2, -2), int2(2, -2), int2(-2, 2), int2(2, 2)
+    };
+    static const float Weights8[8] = {
+        0.18, 0.18, 0.18, 0.18,
+        0.07, 0.07, 0.07, 0.07
+    };
+
+    float cKw = 0.30;
+    float3 sumD = cDiff.rgb * cKw;
+    float3 sumS = cSpec.rgb * cKw;
+    float wDSum = cKw;
+    float wSSum = cKw;
+    float cDiffLum = Luminance(cDiff.rgb);
+    float cSpecLum = Luminance(cSpec.rgb);
+
+    [unroll] for (uint tap = 0u; tap < 8u; ++tap)
+    {
+        int2 q = pixel + Kernel8[tap] * ((tap < 4u) ? 2 : 1);
+        if (any(q < 0) || any(q >= extent)) continue;
+
+        float4 qD = rtInputA.Load(int3(q, 0));
+        if (qD.w <= 0.0) continue;
+        float dz = abs(qD.w - centerZ) * invSigmaZ;
+        if (dz > 3.5) continue;
+
+        float4 qS = rtInputB.Load(int3(q, 0));
+        float2 qOctN; float qVarDummy;
+        UnpackDiSpecMeta11(qS.w, qOctN, qVarDummy);
+        float cosN = saturate(dot(centerN, DecodeOctNormal(qOctN)));
+        if (cosN < 0.72) continue;
+
+        float kBase = Weights8[tap] * exp(-0.5 * dz * dz);
+        float c2 = cosN * cosN;
+        float c4 = c2 * c2;
+        float c16 = c4 * c4;
+
+        float wD = kBase * c16 * exp(-abs(Luminance(qD.rgb) - cDiffLum) * invSigmaDiffL);
+        sumD += qD.rgb * wD;
+        wDSum += wD;
+
+        if (blurSpec)
+        {
+            float wS = kBase * lerp(c16 * c16, c16, saturate(rough))
+                * exp(-abs(Luminance(qS.rgb) - cSpecLum) * invSigmaSpecL);
+            sumS += qS.rgb * wS;
+            wSSum += wS;
+        }
+    }
+
+    rtOutA[pixel] = float4(sumD / max(1e-6, wDSum), 1.0);
+    rtOutB[pixel] = float4(blurSpec ? (sumS / max(1e-6, wSSum)) : cSpec.rgb, 1.0);
 }
 
 #endif // !SE_RT_COMPOSITE_ONLY

@@ -24,7 +24,9 @@ bool PrepareD3D12ShadingExtensions(D3D12Presentation& p,D3D12FrameContext& frame
             if(!CheckGraphicsResult(p.memory->Create(description,D3D12_RESOURCE_STATE_COMMON,nullptr,defaults->textures[i],defaultNames[i]),text,"D3D12.CreateTextureFailed"))return false;
         description.Format=DXGI_FORMAT_R32_FLOAT;
         if(!CheckGraphicsResult(p.memory->Create(description,D3D12_RESOURCE_STATE_COMMON,nullptr,defaults->textures[4],"Shading.FarDepth"),text,"D3D12.CreateTextureFailed"))return false;
-        if(!CheckGraphicsResult(p.srvPool->Allocate(6,defaults->views),text,"D3D12.DescriptorCapacityExceeded"))return false;
+        description.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if(!CheckGraphicsResult(p.memory->Create(description,D3D12_RESOURCE_STATE_COMMON,nullptr,defaults->textures[5],"Shading.Zero"),text,"D3D12.CreateTextureFailed"))return false;
+        if(!CheckGraphicsResult(p.srvPool->Allocate(7,defaults->views),text,"D3D12.DescriptorCapacityExceeded"))return false;
         D3D12_SHADER_RESOURCE_VIEW_DESC view{};view.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;view.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
         view.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;view.Texture2D.MipLevels=1;
         for(UINT i=0;i<4;++i)device->CreateShaderResourceView(defaults->textures[i].Get(),&view,defaults->views->Cpu(i));
@@ -34,6 +36,8 @@ bool PrepareD3D12ShadingExtensions(D3D12Presentation& p,D3D12FrameContext& frame
         device->CreateShaderResourceView(nullptr,&empty,defaults->views->Cpu(4));
         view.Format=DXGI_FORMAT_R32_FLOAT;
         device->CreateShaderResourceView(defaults->textures[4].Get(),&view,defaults->views->Cpu(5));
+        view.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
+        device->CreateShaderResourceView(defaults->textures[5].Get(),&view,defaults->views->Cpu(6));
         p.shadingDefaults=std::move(defaults);
     }
     auto candidate=std::make_shared<D3D12ShadingFrame>();candidate->defaults=p.shadingDefaults;
@@ -60,11 +64,14 @@ bool PrepareD3D12ShadingExtensions(D3D12Presentation& p,D3D12FrameContext& frame
         }
         candidate->backdrop=p.opaqueBackdrop;
     }
+    const bool restirDi=frame.rayTracing&&frame.rayTracing->restirDiValid;
     D3D12LocalLightConstants local{};
     if(!PrepareD3D12LocalLightConstants(content.forward->localLights,local))return false;
     if(!CheckGraphicsResult(frame.uploads.Allocate(sizeof(local),256,candidate->localLightConstants),text,"D3D12.UploadCapacityExceeded"))return false;
     std::memcpy(candidate->localLightConstants.cpu,&local,sizeof(local));
-    const UINT layers=static_cast<UINT>(local.info.z);
+    const bool skipRasterLocalShadow=restirDi&&frame.rayTracing->allShadowCastersTraced&&!hasTransparent
+        &&!(content.forward->indoor.volumetricFog&&content.forward->indoor.fogDensity>0.f);
+    const UINT layers=skipRasterLocalShadow?0u:static_cast<UINT>(local.info.z);
     if(layers)
     {
         if(!content.shadow||!content.shadowPipeline||!AcquireD3D12LocalShadow(p,layers,candidate->localShadow,text))return false;
@@ -73,8 +80,8 @@ bool PrepareD3D12ShadingExtensions(D3D12Presentation& p,D3D12FrameContext& frame
     }
     if(!candidate->defaults->initialized)
     {
-        if(!CheckGraphicsResult(frame.uploads.Allocate(2560,512,candidate->defaultUpload),text,"D3D12.UploadCapacityExceeded"))return false;
-        std::memset(candidate->defaultUpload.cpu,0,2560);
+        if(!CheckGraphicsResult(frame.uploads.Allocate(3072,512,candidate->defaultUpload),text,"D3D12.UploadCapacityExceeded"))return false;
+        std::memset(candidate->defaultUpload.cpu,0,3072);
         const std::uint16_t white[]{0x3c00,0x3c00,0x3c00,0x3c00},normal[]{0x3800,0x3800,0x3c00,0x3c00};
         const std::uint16_t black[]{0,0,0,0x3c00},gray[]{0x3800,0x3800,0x3800,0x3c00};
         const float farDepth=1.0f;
@@ -91,12 +98,21 @@ bool PrepareD3D12ShadingExtensions(D3D12Presentation& p,D3D12FrameContext& frame
     const bool aoActive=rtVis?frame.rayTracing->aoValid:(frame.ambientOcclusion&&frame.ambientOcclusion->statistics.aoValid);
     const bool shadowActive=rtVis?frame.rayTracing->shadowsValid:(frame.ambientOcclusion&&frame.ambientOcclusion->statistics.contactValid);
     constants.viewport={float(width),float(height),aoActive?1.f:0.f,shadowActive?1.f:0.f};
+    constants.probeSpacing.w=restirDi?1.f:0.f;
     if(!CheckGraphicsResult(frame.uploads.Allocate(512,256,frame.shadingConstants),text,"D3D12.UploadCapacityExceeded"))return false;
     std::memset(frame.shadingConstants.cpu,0,512);std::memcpy(frame.shadingConstants.cpu,&constants,sizeof(constants));
     frame.shadingMaterials.resize(content.meshes.size());candidate->views.resize(content.meshes.size());
     auto occlusion=rtVis?GetD3D12RayTracingVisibilityView(frame):GetD3D12AmbientOcclusionView(frame);
     if(rtVis&&occlusion.ptr)candidate->occlusionResource=frame.rayTracing->targets->visibility;
     else if(occlusion.ptr)candidate->occlusionResource=frame.ambientOcclusion->output->visibility;
+    const auto transReflView=GetD3D12RayTracingTransparentReflectionView(frame);
+    const auto directDiffView=GetD3D12RayTracingDirectDiffuseView(frame);
+    const auto directSpecView=GetD3D12RayTracingDirectSpecularView(frame);
+    if(restirDi&&directDiffView.ptr&&directSpecView.ptr)
+    {
+        candidate->directDiffuseResource=frame.rayTracing->targets->directDiffuse;
+        candidate->directSpecularResource=frame.rayTracing->targets->directSpecular;
+    }
     const auto defaultUserCpu=[&](std::uint8_t defKind)->D3D12_CPU_DESCRIPTOR_HANDLE
     {
         if(defKind==3u)return candidate->defaults->views->Cpu(1); // Bump
@@ -104,6 +120,7 @@ bool PrepareD3D12ShadingExtensions(D3D12Presentation& p,D3D12FrameContext& frame
         if(defKind==2u)return candidate->defaults->views->Cpu(3); // Gray
         return candidate->defaults->views->Cpu(0);                // White
     };
+    const auto zeroView=candidate->defaults->views->Cpu(6);
     for(size_t index=0;index<content.meshes.size();++index)
     {
         const auto& draw=content.meshes[index];auto& table=candidate->views[index];
@@ -114,6 +131,9 @@ bool PrepareD3D12ShadingExtensions(D3D12Presentation& p,D3D12FrameContext& frame
         table[13]=isTransparent?candidate->backdrop->views->Cpu(0):candidate->defaults->views->Cpu(5); // t26 sceneDepthMap
         table[14]=isTransparent?candidate->backdrop->views->Cpu(1):candidate->defaults->views->Cpu(2); // t27 sceneColorMap
         for(UINT u=0;u<4;++u)table[15+u]=defaultUserCpu(draw.userTextureDefaults[u]);                  // t28..t31 userTex0..3
+        table[19]=(isTransparent&&transReflView.ptr)?transReflView:zeroView;                           // t32 rtTransparentReflectionMap
+        table[20]=(!isTransparent&&restirDi&&directDiffView.ptr)?directDiffView:zeroView;              // t33 rtDirectDiffuseMap
+        table[21]=(!isTransparent&&restirDi&&directSpecView.ptr)?directSpecView:zeroView;              // t34 rtDirectSpecularMap
         if(occlusion.ptr)table[0]=occlusion;
         const auto store=[&](const D3D12Texture* texture,UINT slot,bool srgb)
         {
@@ -135,7 +155,7 @@ bool RecordD3D12ShadingExtensionsPreDepthNormals(D3D12Presentation& p,D3D12Frame
     if(!data.defaults->initialized)
     {
         if(!data.defaultUpload.resource||!use(*data.defaultUpload.resource,D3D12_RESOURCE_STATE_COPY_SOURCE,"Shading.DefaultUpload"))return false;
-        for(UINT i=0;i<5;++i)
+        for(UINT i=0;i<6;++i)
         {
             auto& texture=*data.defaults->textures[i].Get();if(!use(texture,D3D12_RESOURCE_STATE_COPY_DEST,"Shading.DefaultTexture"))return false;
             D3D12_TEXTURE_COPY_LOCATION source{};source.pResource=data.defaultUpload.resource;source.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -154,9 +174,18 @@ bool RecordD3D12ShadingExtensionsPreDepthNormals(D3D12Presentation& p,D3D12Frame
 }
 bool RecordD3D12ShadingExtensions(D3D12Presentation& p,D3D12FrameContext& frame,D3D12StateRecording& states,const Localization& text)
 {
-    if(!frame.shading||!frame.shading->occlusionResource)return true;
-    return CheckGraphicsResult(states.Use(*p.commandList.Get(),*frame.shading->occlusionResource.Get(),
-        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,"Shading.OcclusionRead"),text,"D3D12.StateTrackingFailed");
+    if(!frame.shading)return true;
+    auto& commands=*p.commandList.Get();
+    if(frame.shading->occlusionResource
+        &&!CheckGraphicsResult(states.Use(commands,*frame.shading->occlusionResource.Get(),
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,"Shading.OcclusionRead"),text,"D3D12.StateTrackingFailed"))return false;
+    if(frame.shading->directDiffuseResource
+        &&!CheckGraphicsResult(states.Use(commands,*frame.shading->directDiffuseResource.Get(),
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,"Shading.RtDirectDiffuseRead"),text,"D3D12.StateTrackingFailed"))return false;
+    if(frame.shading->directSpecularResource
+        &&!CheckGraphicsResult(states.Use(commands,*frame.shading->directSpecularResource.Get(),
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,"Shading.RtDirectSpecularRead"),text,"D3D12.StateTrackingFailed"))return false;
+    return true;
 }
 bool RecordD3D12ShadingExtensionsPreTransparent(D3D12Presentation& p,D3D12FrameContext& frame,
     ID3D12Resource& opaqueColor,D3D12StateRecording& states,const Localization& text)

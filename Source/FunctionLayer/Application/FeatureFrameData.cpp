@@ -99,6 +99,7 @@ void ApplyFeatureFrameData(const World& world,FrameData& frame,RenderDefaults de
         frame.rayTracing={};
         frame.rayTracing.enabled=flag("render.rayTracing");
         frame.rayTracing.shadows=flag("render.rtShadows");
+        frame.rayTracing.restirDi=flag("render.rtRestirDi");
         frame.rayTracing.shadowStrength=number("render.rtShadowStrength");
         frame.rayTracing.reflections=flag("render.rtReflections");
         frame.rayTracing.reflectionStrength=number("render.rtReflectionStrength");
@@ -144,7 +145,8 @@ void ApplyFeatureFrameData(const World& world,FrameData& frame,RenderDefaults de
         if(flag("render.post"))
         {
             rhi::PostProcessSettings settings;settings.bloom=flag("render.bloom");settings.bloomThreshold=number("render.bloomThreshold");settings.bloomStrength=number("render.bloomStrength");
-            settings.fxaa=flag("render.fxaa");settings.taa=flag("render.taa");settings.supersample4x=flag("render.supersample4x");settings.autoExposure=flag("render.autoExposure");settings.lutEnabled=flag("render.lutEnabled");
+            settings.fxaa=flag("render.fxaa");settings.taa=flag("render.taa");settings.taau=flag("render.taau");settings.renderScale=number("render.renderScale");
+            settings.supersample4x=flag("render.supersample4x");settings.autoExposure=flag("render.autoExposure");settings.lutEnabled=flag("render.lutEnabled");
             settings.vignette=number("render.vignette");settings.chromaticAberration=number("render.chromaticAberration");settings.filmGrain=number("render.filmGrain");
             settings.dofBlur=number("render.dofBlur");settings.dofFocusDistance=number("render.dofFocusDistance");settings.dofFocusRange=number("render.dofFocusRange");
             settings.transientAliasing=frame.transientAliasing;

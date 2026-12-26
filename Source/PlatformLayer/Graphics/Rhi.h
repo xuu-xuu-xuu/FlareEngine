@@ -279,6 +279,7 @@ struct DrawIndexed
     // 因此不需要常驻缓冲或 GPU 句柄。jointOffset 是调色板在本绘制绑定范围内的字节偏移。
     std::span<const std::byte> skinPalette{};
     std::uint32_t skinJointOffset=0,skinJointCount=0;
+    std::span<const std::byte> previousSkinPalette{};
     MaterialAlphaMode alphaMode=MaterialAlphaMode::Opaque;
     float alphaCutoff=.5f; // 有限且 >=0；>1 合法并自然全裁，不钳到1。
     std::uint64_t stableId=0; // 仅 CPU 透明排序/诊断，绝不转成 float 上传。
@@ -370,10 +371,14 @@ struct PostProcessSettings
     // G14：TAA。关闭时 ToneMap/Bloom 直接读 HDR，FXAA 保持原回退路径。
     // 两个裁剪矩阵由调用方提供（均不含采样抖动）；historyValid=false 表示首帧/resize/cut。
     bool taa=false;
+    bool taau=false;            // SM 6.5 时域超分辨率（启用时接管内部渲染缩放、亚像素重投影与对比度自适应锐化）。
+    float renderScale=0.75f;    // TAAU 内部光栅渲染倍率 [0.50, 1.00]。
+    float taaJitterX=0.0f,taaJitterY=0.0f;
     Mat4 taaCurrentClipFromWorld{},taaPreviousClipFromWorld{};
     bool taaHistoryValid=false;
     float taaStaticBlend=0.1f,taaDynamicBlend=0.2f;
     float taaDepthThreshold=0.05f,taaVelocityThreshold=0.01f,taaSharpen=0.0f;
+    float taauSharpen=0.35f;
     bool supersample4x=false; // HDR 几何 2×2 空间采样，后处理保持输出分辨率。
     bool transientAliasing=false; // RG104-19：由 FrameGraph 证明不重叠瞬态纹理共享物理堆槽位。
 };
@@ -447,10 +452,20 @@ enum class RayTracingDenoiser : std::uint8_t
     Svgf = 1,
     Neural = 2
 };
+// DXR 1.1 多态局部光源 GPU 描述符（Point=0 / Spot=1 / Rectangle=2，单缓存行 64B 对齐，无数量硬上限）。
+struct alignas(16) RtPolymorphicLight
+{
+    Vec4 posRadius{};     // Point/Spot: xyz=position, w=range; Rectangle: xyz=center, w=effectiveRange
+    Vec4 radianceType{};  // rgb=linear radiance, w=type (0=Point, 1=Spot, 2=Rectangle)
+    Vec4 dirSoftRadius{}; // Point/Spot: xyz=spotDir, w=softRadius; Rectangle: xyz=halfU, w=area
+    Vec4 aux0{};          // Spot: x=innerCos, y=outerCos; Rectangle: xyz=halfV, w=0
+};
+static_assert(sizeof(RtPolymorphicLight)==64);
+
 struct RayTracingSettings
 {
     bool enabled=false;
-    bool shadows=true,reflections=true,ambientOcclusion=true,globalIllumination=true;
+    bool shadows=true,reflections=true,ambientOcclusion=true,globalIllumination=true,restirDi=true;
     float shadowStrength=1.f,reflectionStrength=1.f,aoStrength=.85f,giStrength=1.f;
     float aoRadius=1.5f,maxDistance=120.f,sunAngularRadius=.0093f,normalBias=.015f;
     float maxRoughness=.78f,historyBlendWeight=.90f;
@@ -461,8 +476,9 @@ struct RayTracingSettings
     bool historyValid=false;
     std::uint64_t sceneToken=0;
     bool VisibilityEnabled() const noexcept {return enabled&&((shadows&&shadowStrength>0)||(ambientOcclusion&&aoStrength>0&&aoRadius>0));}
+    bool RestirDiEnabled() const noexcept {return enabled&&restirDi&&shadows&&shadowStrength>0;}
     bool IndirectEnabled() const noexcept {return enabled&&((reflections&&reflectionStrength>0)||(globalIllumination&&giStrength>0));}
-    bool Active() const noexcept {return VisibilityEnabled()||IndirectEnabled();}
+    bool Active() const noexcept {return VisibilityEnabled()||RestirDiEnabled()||IndirectEnabled();}
 };
 enum class RayTracingFallback : std::uint32_t
 {
@@ -472,11 +488,13 @@ enum class RayTracingFallback : std::uint32_t
 struct RayTracingStatistics
 {
     bool requested=false,supported=false,valid=false,shadowsValid=false,aoValid=false,reflectionsValid=false,giValid=false;
+    bool restirDiValid=false,transparentReflectionsValid=false;
     bool neuralRequested=false,neuralActive=false;
     RayTracingFallback fallback=RayTracingFallback::None;
     std::uint32_t blasCount=0,blasBuilds=0,blasCacheHits=0,tlasInstances=0,uniqueMeshes=0,unsupportedDraws=0;
+    std::uint32_t polymorphicLights=0;
     std::uint64_t accelerationBytes=0,scratchBytes=0,denoiserBytes=0;
-    double traceVisMs=0.0,denoiseVisMs=0.0,traceIndirectMs=0.0,denoiseIndirectMs=0.0,compositeMs=0.0;
+    double traceVisMs=0.0,denoiseVisMs=0.0,traceIndirectMs=0.0,denoiseIndirectMs=0.0,compositeMs=0.0,restirDiMs=0.0,transReflMs=0.0;
 };
 struct ForwardLighting
 {
@@ -492,6 +510,7 @@ struct ForwardLighting
     ClusteredLighting cluster;
     ShadingFrameBindings shading;
     std::vector<LocalLight> localLights;
+    std::vector<RtPolymorphicLight> rtLocalLights;
     bool gpuDriven=false,meshletCulling=false,gpuDrivenHiZ=false,preferMeshShader=false;
     IndoorLightingSettings indoor;
     RayTracingSettings rayTracing;

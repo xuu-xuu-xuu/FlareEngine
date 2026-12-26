@@ -200,10 +200,15 @@ private:
     flare::rhi::Pipeline occlusionPipeline_;
     // G14：FLARE_TAA=1 启用抖动、速度缓冲与历史；上一帧矩阵/世界用于重投影。
     bool taaEnabled_=false;
+    bool taauEnabled_=false;
+    float taauRenderScale_=0.75f;
     flare::Mat4 previousViewProjection_{};
     bool previousViewProjectionValid_=false;
     std::uint32_t lastSurfaceWidth_=0,lastSurfaceHeight_=0;
+    std::uint32_t lastTaaSceneWidth_=0,lastTaaSceneHeight_=0;
+    flare::StableEntityId lastTaaCameraId_=0;
     std::unordered_map<flare::StableEntityId,flare::Mat4> previousWorlds_;
+    std::unordered_map<flare::StableEntityId,std::vector<std::byte>> previousSkinPalettes_;
     std::filesystem::path captureOutput_;
     std::uint64_t captureFrame_=0;
     bool captured_=false;

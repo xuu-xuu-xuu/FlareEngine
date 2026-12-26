@@ -143,6 +143,53 @@ D3D12StateStatistics D3D12StateRegistry::Stats() const
     {++stats.resources;stats.subresources+=record->states.size();}
     return stats;
 }
+void D3D12StateRecording::BeginBatch(ID3D12GraphicsCommandList& commands) noexcept
+{
+    if(batchDepth_>0&&batchCommands_&&batchCommands_!=&commands)FlushBarriers();
+    batchCommands_=&commands;
+    ++batchDepth_;
+}
+void D3D12StateRecording::EndBatch() noexcept
+{
+    if(batchDepth_==0)return;
+    --batchDepth_;
+    if(batchDepth_==0){FlushBarriers();batchCommands_=nullptr;}
+}
+void D3D12StateRecording::FlushBarriers() noexcept
+{
+    if(!pendingBarriers_.empty()&&batchCommands_)
+        batchCommands_->ResourceBarrier(static_cast<UINT>(pendingBarriers_.size()),pendingBarriers_.data());
+    pendingBarriers_.clear();
+}
+void D3D12StateRecording::EmitOrQueue(ID3D12GraphicsCommandList& commands,const D3D12_RESOURCE_BARRIER& barrier)
+{
+    if(batchDepth_==0)
+    {
+        commands.ResourceBarrier(1,&barrier);
+        return;
+    }
+    if(batchCommands_&&batchCommands_!=&commands)FlushBarriers();
+    batchCommands_=&commands;
+    ID3D12Resource* target=nullptr;
+    if(barrier.Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)target=barrier.Transition.pResource;
+    else if(barrier.Type==D3D12_RESOURCE_BARRIER_TYPE_UAV)target=barrier.UAV.pResource;
+    else if(barrier.Type==D3D12_RESOURCE_BARRIER_TYPE_ALIASING)target=barrier.Aliasing.pResourceAfter;
+    if(target)
+    {
+        const bool conflict=std::any_of(pendingBarriers_.begin(),pendingBarriers_.end(),[target](const D3D12_RESOURCE_BARRIER& b){
+            if(b.Type==D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)return b.Transition.pResource==target;
+            if(b.Type==D3D12_RESOURCE_BARRIER_TYPE_UAV)return b.UAV.pResource==target;
+            if(b.Type==D3D12_RESOURCE_BARRIER_TYPE_ALIASING)return b.Aliasing.pResourceBefore==target||b.Aliasing.pResourceAfter==target;
+            return false;
+        });
+        if(conflict||pendingBarriers_.size()>=64)FlushBarriers();
+    }
+    else if(pendingBarriers_.size()>=64)
+    {
+        FlushBarriers();
+    }
+    pendingBarriers_.push_back(barrier);
+}
 HRESULT D3D12StateRecording::Use(ID3D12GraphicsCommandList& commands,ID3D12Resource& resource,D3D12_RESOURCE_STATES desired,
     const char* pass,UINT first,UINT count)
 {
@@ -178,7 +225,7 @@ HRESULT D3D12StateRecording::Use(ID3D12GraphicsCommandList& commands,ID3D12Resou
         {
             D3D12_RESOURCE_BARRIER barrier{};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
             barrier.Aliasing={slotIt->second.owner,&resource};
-            commands.ResourceBarrier(1,&barrier);
+            EmitOrQueue(commands,barrier);
             slotIt->second.owner=&resource;
             slotIt->second.ownerRecord=local.record;
             local.activate=true;
@@ -190,7 +237,7 @@ HRESULT D3D12StateRecording::Use(ID3D12GraphicsCommandList& commands,ID3D12Resou
     else if(local.record->activationPending&&!local.activate)
     {
         D3D12_RESOURCE_BARRIER barrier{};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_ALIASING;barrier.Aliasing={nullptr,&resource};
-        commands.ResourceBarrier(1,&barrier);local.activate=true;
+        EmitOrQueue(commands,barrier);local.activate=true;
         events_.push_back({local.record->serial,0,local.record->name,pass,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
             local.states[0],local.states[0],false,true});
     }
@@ -206,9 +253,11 @@ HRESULT D3D12StateRecording::Use(ID3D12GraphicsCommandList& commands,ID3D12Resou
         if(uniform){std::fill(local.states.begin(),local.states.end(),desired);break;}
         local.states[index]=desired;
     }
-    if(!barriers.empty())commands.ResourceBarrier(static_cast<UINT>(barriers.size()),barriers.data());
+    if(batchDepth_>0&&barriers.size()==1)EmitOrQueue(commands,barriers[0]);
+    else if(!barriers.empty()){FlushBarriers();commands.ResourceBarrier(static_cast<UINT>(barriers.size()),barriers.data());}
     if(needAliasDiscard)
     {
+        FlushBarriers();
         commands.DiscardResource(&resource,nullptr);
         ++pendingDiscards_;
     }
@@ -224,13 +273,14 @@ HRESULT D3D12StateRecording::UavBarrier(ID3D12GraphicsCommandList& commands,ID3D
         ||(activeState==D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE&&ValidUsage(*local.record,D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE));
     if(!validUav||!std::all_of(local.states.begin(),local.states.end(),[activeState](auto state){return state==activeState;}))return E_INVALIDARG;
     D3D12_RESOURCE_BARRIER barrier{};barrier.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;barrier.UAV.pResource=&resource;
-    commands.ResourceBarrier(1,&barrier);
+    EmitOrQueue(commands,barrier);
     events_.push_back({local.record->serial,0,local.record->name,pass,D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
         activeState,activeState,false,false,true});return S_OK;
 }
 void D3D12StateRecording::Commit()
 {
     if(committed_)return;
+    FlushBarriers();
     const auto submission=++registry_.submissions_;
     std::vector<D3D12StateEvent> decays;
     for(auto& [_,local]:local_)

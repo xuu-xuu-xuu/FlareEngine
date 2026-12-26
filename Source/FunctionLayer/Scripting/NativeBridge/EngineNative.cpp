@@ -61,6 +61,8 @@ struct RuntimeAppearance
     bool dofOverride=false;
     float dofFocusDistance=10.0f,dofFocusRange=8.0f,dofBlur=0.0f;
     int rtEnabledOverride=-1,rtDenoiserOverride=-1;
+    int taauEnabledOverride=-1;
+    float taauScaleOverride=-1.0f;
     std::optional<flare::SkyView> sky;
 
     void Apply(flare::FrameData& frame) const
@@ -72,6 +74,24 @@ struct RuntimeAppearance
             frame.post->dofFocusRange=dofFocusRange;
             frame.post->dofBlur=dofBlur;
         }
+        if((taauEnabledOverride>0||(taauScaleOverride>=0.5f&&taauScaleOverride<=1.0f))&&!frame.post)
+        {
+            frame.sceneRenderSettings=true;
+            frame.post.emplace();
+        }
+        if(taauEnabledOverride>=0&&frame.post)
+        {
+            frame.post->taau=(taauEnabledOverride!=0);
+            if(taauEnabledOverride>0)
+            {
+                frame.depthNormals=true;
+                frame.post->taa=false;
+                frame.post->supersample4x=false;
+                frame.post->fxaa=false;
+            }
+        }
+        if(taauScaleOverride>=0.5f&&taauScaleOverride<=1.0f&&frame.post)
+            frame.post->renderScale=taauScaleOverride;
         if(rtEnabledOverride>=0)
         {
             frame.rayTracing.enabled=(rtEnabledOverride!=0);

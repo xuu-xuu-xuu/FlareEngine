@@ -149,6 +149,9 @@ struct D3D12FrameContent
     std::span<const D3D12MeshDraw> meshes;
     std::size_t opaqueDrawCount=SIZE_MAX; // 未声明透明时保持旧整批语义。
     flare::Mat4 viewProjection;
+    flare::Mat4 unjitteredViewProjection;
+    flare::Mat4 previousUnjitteredViewProjection;
+    bool motionValid=false;
     UINT64 sourceFrame=0;
     const flare::rhi::ForwardLighting* forward=nullptr;
     const D3D12MeshPipeline* outputPipeline=nullptr;

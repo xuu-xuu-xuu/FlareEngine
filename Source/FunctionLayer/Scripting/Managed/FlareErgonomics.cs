@@ -801,4 +801,12 @@ public static class F_Graphics
     /// <summary>清除运行时光追覆盖，恢复当前场景 RenderSettings 的默认配置。</summary>
     public static void ResetRayTracing()
         => ScriptSystem.Current?.Session.SetRayTracing(null, null);
+
+    /// <summary>运行时覆盖 SM 6.5 时域超分辨率（TAAU）开关与内部渲染倍率（0.50..1.00，<c>null</c> 表示沿用场景设置）。</summary>
+    public static void SetTemporalUpscaling(bool? enabled = null, float? renderScale = null)
+        => ScriptSystem.Current?.Session.SetTemporalUpscaling(enabled, renderScale);
+
+    /// <summary>清除运行时 TAAU 时域超分覆盖，恢复当前场景 RenderSettings 的默认配置。</summary>
+    public static void ResetTemporalUpscaling()
+        => ScriptSystem.Current?.Session.SetTemporalUpscaling(null, null);
 }

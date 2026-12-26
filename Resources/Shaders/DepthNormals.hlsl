@@ -13,6 +13,9 @@
 #include "UserSurfaceContract.hlsli"
 #endif
 #endif
+#if defined(SE_DEPTH_NORMAL_MOTION) && defined(SE_SKINNED)
+#include "Skinning.hlsli"
+#endif
 struct VertexInput {float3 position:POSITION;float3 normal:NORMAL;float2 uv:TEXCOORD0;float4 tangent:TANGENT;};
 struct PixelInput
 {
@@ -207,3 +210,141 @@ IndoorSurface PSIndoor(PixelInput input,bool frontFace:SV_IsFrontFace)
     EvaluateDepthNormalSurface(input,frontFace,true,output.normal,output.material);
     return output;
 }
+float4 PSTransparentGbuffer(PixelInput input,bool frontFace:SV_IsFrontFace):SV_Target0
+{
+    float2 octNormal;float4 material;
+    EvaluateDepthNormalSurface(input,frontFace,true,octNormal,material);
+    if(material.a<0.0)return float4(0.0,0.0,0.0,0.0);
+    float rough=max(0.045,float(uint(round(material.a))%32u)/31.0);
+    return float4(saturate(octNormal*0.5+0.5),saturate(rough),1.0);
+}
+#ifdef SE_DEPTH_NORMAL_MOTION
+#ifdef SE_VERTEX_COMPRESSED
+struct MotionVertexInput
+{
+    float4 position:POSITION;float2 normal:NORMAL;float2 uv:TEXCOORD0;float4 tangent:TANGENT;
+#ifdef SE_SKINNED
+    uint4 joints:JOINTS0;float4 weights:WEIGHTS0;
+#endif
+};
+float3 DecodeMotionOctahedral(float2 encoded)
+{
+    float2 e=encoded*2.0-1.0;
+    float3 n=float3(e,1.0-abs(e.x)-abs(e.y));
+    if(n.z<0)n.xy=(1.0-abs(n.yx))*float2(e.x<0?-1.0:1.0,e.y<0?-1.0:1.0);
+    return normalize(n);
+}
+#else
+struct MotionVertexInput
+{
+    float3 position:POSITION;float3 normal:NORMAL;float2 uv:TEXCOORD0;float4 tangent:TANGENT;
+#ifdef SE_SKINNED
+    uint4 joints:JOINTS0;float4 weights:WEIGHTS0;
+#endif
+};
+#endif
+struct MotionPixelInput
+{
+    float4 position:SV_POSITION;
+    float3 worldPosition:TEXCOORD1;
+    float3 normal:NORMAL;
+    float2 uv:TEXCOORD0;
+    float4 tangent:TANGENT;
+#if defined(SE_MATERIAL_SURFACE) && defined(SE_USER_SURFACE) && !defined(SE_DEPTH_NORMAL_BASIC)
+    float3 localPosition:TEXCOORD3;
+#endif
+    float4 currClip:TEXCOORD4;
+    float4 prevClip:TEXCOORD5;
+};
+MotionPixelInput VSMotion(MotionVertexInput input)
+{
+    MotionPixelInput output=(MotionPixelInput)0;
+#ifdef SE_VERTEX_COMPRESSED
+    float3 localPosition=input.position.xyz;
+    float3 localNormal=DecodeMotionOctahedral(input.normal);
+    float4 localTangent=float4(input.tangent.xyz*2.0-1.0,input.tangent.w*2.0-1.0);
+#else
+    float3 localPosition=input.position;
+    float3 localNormal=input.normal;
+    float4 localTangent=input.tangent;
+#endif
+    float3 prevLocalPosition=localPosition;
+    float3 prevLocalNormal=localNormal;
+#ifdef SE_SKINNED
+    const uint currSkinOff=(uint)max(0.0,skin.x);
+    const float4x4 currSkin=WeightedSkinMatrix(currSkinOff,input.joints,input.weights);
+    localPosition=SkinPosition(currSkin,localPosition);
+    localNormal=SkinDirection(currSkin,localNormal);
+    localTangent=float4(SkinDirection(currSkin,localTangent.xyz),localTangent.w);
+    const uint prevSkinOff=motionMeta.z!=0u?motionMeta.y:currSkinOff;
+    const float4x4 prevSkin=WeightedSkinMatrix(prevSkinOff,input.joints,input.weights);
+    prevLocalPosition=SkinPosition(prevSkin,prevLocalPosition);
+    prevLocalNormal=SkinDirection(prevSkin,prevLocalNormal);
+#endif
+#if defined(SE_MATERIAL_SURFACE) && defined(SE_USER_SURFACE) && !defined(SE_DEPTH_NORMAL_BASIC) && defined(FLARE_HAS_VERTEX)
+    float3 baseCurrPos=localPosition,baseCurrNrm=localNormal;
+    FlareVertexInput userV;
+    userV.localPos=baseCurrPos;userV.localNormal=baseCurrNrm;userV.uv=input.uv;userV.time=flareTime;
+    FlareVertex(userV);
+    localPosition=userV.localPos;localNormal=userV.localNormal;
+    float prevT=flareTime.x-flareTime.w;
+    FlareVertexInput prevUserV;
+    prevUserV.localPos=prevLocalPosition;prevUserV.localNormal=prevLocalNormal;prevUserV.uv=input.uv;
+    prevUserV.time=float4(prevT,sin(prevT),cos(prevT),flareTime.w);
+    flareOverrideTime=prevUserV.time;flareUseOverrideTime=true;
+    FlareVertex(prevUserV);
+    flareUseOverrideTime=false;
+    prevLocalPosition=prevUserV.localPos;
+#endif
+    output.position=mul(clipFromLocal,float4(localPosition,1));
+    output.worldPosition=mul(worldFromLocal,float4(localPosition,1)).xyz;
+    output.normal=mul(normalFromLocal,float4(localNormal,0)).xyz;
+    output.tangent=float4(mul(worldFromLocal,float4(localTangent.xyz,0)).xyz,localTangent.w);
+    output.uv=input.uv;
+#if defined(SE_MATERIAL_SURFACE) && defined(SE_USER_SURFACE) && !defined(SE_DEPTH_NORMAL_BASIC)
+    output.localPosition=localPosition;
+#endif
+    output.currClip=mul(unjitteredClipFromLocal,float4(localPosition,1));
+    output.prevClip=mul(previousUnjitteredClipFromLocal,float4(prevLocalPosition,1));
+    return output;
+}
+float2 ProjectMotionUv(float4 clip)
+{
+    const float w=clip.w>1e-6f?clip.w:1e-6f;
+    const float2 ndc=clip.xy/w;
+    return float2(ndc.x*0.5f+0.5f,0.5f-ndc.y*0.5f);
+}
+float2 ComputeMotionVelocity(float4 currClip,float4 prevClip)
+{
+    const bool valid=(motionMeta.x!=0u)&&(currClip.w>1e-6f)&&(prevClip.w>1e-6f);
+    const float2 vel=ProjectMotionUv(prevClip)-ProjectMotionUv(currClip);
+    const bool finiteVel=dot(vel,vel)<=1e6f;
+    return (valid&&finiteVel)?vel:float2(2.0f,2.0f);
+}
+PixelInput StripMotionInput(MotionPixelInput input)
+{
+    PixelInput base=(PixelInput)0;
+    base.position=input.position;base.worldPosition=input.worldPosition;
+    base.normal=input.normal;base.uv=input.uv;base.tangent=input.tangent;
+#if defined(SE_MATERIAL_SURFACE) && defined(SE_USER_SURFACE) && !defined(SE_DEPTH_NORMAL_BASIC)
+    base.localPosition=input.localPosition;
+#endif
+    return base;
+}
+struct MotionSurface {float2 normal:SV_Target0;float2 velocity:SV_Target1;};
+MotionSurface PSMotion(MotionPixelInput input,bool frontFace:SV_IsFrontFace)
+{
+    MotionSurface output;float4 unusedMaterial;
+    EvaluateDepthNormalSurface(StripMotionInput(input),frontFace,false,output.normal,unusedMaterial);
+    output.velocity=ComputeMotionVelocity(input.currClip,input.prevClip);
+    return output;
+}
+struct IndoorMotionSurface {float2 normal:SV_Target0;float4 material:SV_Target1;float2 velocity:SV_Target2;};
+IndoorMotionSurface PSIndoorMotion(MotionPixelInput input,bool frontFace:SV_IsFrontFace)
+{
+    IndoorMotionSurface output;
+    EvaluateDepthNormalSurface(StripMotionInput(input),frontFace,true,output.normal,output.material);
+    output.velocity=ComputeMotionVelocity(input.currClip,input.prevClip);
+    return output;
+}
+#endif

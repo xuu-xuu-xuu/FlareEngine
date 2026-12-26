@@ -58,6 +58,7 @@ ByteAddressBuffer featInBuf       : register(t10, space0);
 Texture2D<float4> texSpecPre      : register(t11, space0); // Stage2: 3x3 预积分 Spec (rgb + minCrossCos)
 Texture2D<uint>   texVisHistU     : register(t12, space0); // Stage1: R32_UINT 压缩可见性历史
 Texture2D<uint>   texVisGeomU     : register(t13, space0); // Stage1: R32_UINT 压缩深度与法线
+Texture2D<float2> sceneVelocity   : register(t14, space0); // 全分辨率逐物体无抖动 UV 运动矢量 (prevUv - currUv)
 
 RWByteAddressBuffer featOutBuf    : register(u0, space0);
 RWTexture2D<float4> outTexA       : register(u1, space0); // Stage2: specPing[0] / sPre
@@ -240,6 +241,13 @@ void Accum8To16(Half8 x, uint wBase, inout Half8 y0, inout Half8 y1)
 float ComputeScreenMotionSpeed(int2 fullPx, float viewDist)
 {
     float2 uv = (float2(fullPx) + 0.5) * rtViewport.zw;
+    float2 objVel = sceneVelocity.Load(int3(fullPx, 0));
+    if (all(abs(objVel) <= 1.5))
+    {
+        float2 prevUvV = uv + objVel;
+        if (any(prevUvV < 0.0) || any(prevUvV >= 1.0)) return 1.0;
+        return saturate(length(objVel) * 20.0);
+    }
     float4 rayV = mul(rtViewFromClip, float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.5, 1.0));
     float invRw = (abs(rayV.w) > 1e-8) ? (1.0 / rayV.w) : 1.0;
     float3 r = rayV.xyz * invRw;

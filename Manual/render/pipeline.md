@@ -82,6 +82,7 @@ if (light.type == LightType::Spot || light.castsShadow)
 | 主方向光 (`directional`) | 1 盏 | 按最小稳定实体 ID 取第 1 盏，超量记录 `Rendering.LightLimit` |
 | 局部灯 (`localLights`) | 8 盏（`rhi::MaximumLocalLights`） | 聚光灯和投影点光共享；超量点光回退为无阴影普通点光，超量聚光丢弃并记录 `Rendering.LocalLightLimit` |
 | 普通点光 / Forward+ | 旧路径 8 盏 / 分簇路径 256 盏 | 超量分别记录 `Rendering.LightLimit` / `Rendering.ClusterLightLimit` |
+| 光追多态局部光 (`rtLocalLights`) | 4,096 盏 | 开启 DXR 1.1 光追时无损汇总全部 `Point` / `Spot` / `Rectangle` 面光源，突破光栅 8 投影槽与 256 分簇上限供 `ReSTIR DI` 与间接光 `RIS` 采样 |
 
 ## FrameGraph
 

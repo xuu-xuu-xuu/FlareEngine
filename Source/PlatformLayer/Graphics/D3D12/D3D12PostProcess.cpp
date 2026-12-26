@@ -1,5 +1,6 @@
 #include "D3D12PostProcess.h"
 #include "D3D12Presentation.h"
+#include "D3D12DepthNormals.h"
 #include "D3D12Memory.h"
 #include "D3D12PipelineCache.h"
 #include "D3D12Result.h"
@@ -91,7 +92,8 @@ bool PrepareD3D12PostProcess(D3D12Presentation& p,D3D12FrameContext& frame,const
     const auto& settings=*content.post;
     // 透明帧在真实几何尺寸上先解析纯不透明历史；普通旧帧保留原后处理阶段的历史路径。
     const bool hasTransparent=content.opaqueDrawCount<content.meshes.size();
-    if(settings.taa)
+    const bool legacyTaa=settings.taa&&!settings.taau;
+    if(legacyTaa)
     {
         if(!targets.taaKernel)
         {
@@ -135,7 +137,7 @@ bool PrepareD3D12PostProcess(D3D12Presentation& p,D3D12FrameContext& frame,const
     const UINT nextExposure=1-targets.exposure.exposureIndex;
     const auto exposureSrv=targets.exposureSrvs->Cpu(nextExposure),lutSrv=targets.exposureSrvs->Cpu(2);
     const auto depthSrv=targets.exposureSrvs->Cpu(3);
-    const bool taa=settings.taa&&targets.taaKernel&&!hasTransparent;
+    const bool taa=legacyTaa&&targets.taaKernel&&!hasTransparent;
     const auto sceneColor=taa?targets.taaSrvs->Cpu(1-targets.taa.historyIndex):hdr;
     // 每个后处理 Pass 的绑定表固定 4 槽：前两个沿用旧语义，t2/t3 只由 ToneMap 采样；FXAA 开启 DOF 时在 t1 绑定深度。
     const D3D12_CPU_DESCRIPTOR_HANDLE sources[]{
@@ -164,16 +166,19 @@ bool RecordD3D12PostProcess(D3D12Presentation& p,D3D12FrameContext& frame,const 
     };
     // G14：速度 Pass 复用主场景深度；解析写历史 ping-pong，ToneMap/Bloom 改读解析结果。
     ID3D12Resource* sceneColor=hdrResource;
-    if(settings.taa&&targets.taaKernel&&!frame.opaqueTemporalResolved)
+    if(settings.taa&&!settings.taau&&targets.taaKernel&&!frame.opaqueTemporalResolved)
     {
-        if(!CheckGraphicsResult(targets.taaKernel->RecordVelocity(commands,states,targets.taa,content.meshes,
+        ID3D12Resource* prepassVelocity=(frame.depthNormals&&frame.depthNormals->statistics.complete&&frame.depthNormals->target
+            &&frame.depthNormals->target->velocity&&frame.depthNormals->target->width==targets.taa.width
+            &&frame.depthNormals->target->height==targets.taa.height)?frame.depthNormals->target->velocity.Get():nullptr;
+        if(!prepassVelocity&&!CheckGraphicsResult(targets.taaKernel->RecordVelocity(commands,states,targets.taa,content.meshes,
             content.viewProjection,settings.taaCurrentClipFromWorld,settings.taaPreviousClipFromWorld,*depthResource),text,"D3D12.TaaRecordFailed"))return false;
         D3D12TaaParameters parameters;
         parameters.staticBlend=settings.taaStaticBlend;parameters.dynamicBlend=settings.taaDynamicBlend;
         parameters.depthThreshold=settings.taaDepthThreshold;parameters.velocityThreshold=settings.taaVelocityThreshold;
         parameters.sharpen=settings.taaSharpen;
         parameters.historyValid=(settings.taaHistoryValid&&targets.taa.frames>0&&targets.taaLastSubmission==p.submittedFrames)?1.0f:0.0f;
-        if(!CheckGraphicsResult(targets.taaKernel->Resolve(commands,states,targets.taa,*hdrResource,*depthResource,parameters),
+        if(!CheckGraphicsResult(targets.taaKernel->Resolve(commands,states,targets.taa,*hdrResource,*depthResource,parameters,prepassVelocity),
             text,"D3D12.TaaRecordFailed"))return false;
         sceneColor=targets.taa.historyColor[targets.taa.historyIndex].Get();
         targets.taaLastSubmission=p.submittedFrames+1;
@@ -248,7 +253,7 @@ bool RecordD3D12PostProcess(D3D12Presentation& p,D3D12FrameContext& frame,const 
 bool PrepareD3D12OpaqueTemporal(D3D12Presentation& p,D3D12FrameContext& frame,const D3D12FrameContent& content,
     ID3D12Resource& color,ID3D12Resource& depth,UINT width,UINT height,const Localization& text)
 {
-    if(!content.post||!content.post->taa||content.opaqueDrawCount>=content.meshes.size())return true;
+    if(!content.post||!content.post->taa||content.post->taau||content.opaqueDrawCount>=content.meshes.size())return true;
     if(!frame.post||!frame.post->taaKernel)return false;
     if(!p.opaqueTemporal||p.opaqueTemporal->color.Get()!=&color||p.opaqueTemporal->depth.Get()!=&depth)
     {
@@ -261,15 +266,18 @@ bool PrepareD3D12OpaqueTemporal(D3D12Presentation& p,D3D12FrameContext& frame,co
 bool RecordD3D12OpaqueTemporal(D3D12Presentation& p,D3D12FrameContext& frame,const D3D12FrameContent& content,
     std::span<const D3D12MeshDraw> opaque,ID3D12Resource& color,ID3D12Resource& depth,D3D12StateRecording& states,const Localization& text)
 {
-    if(!content.post||!content.post->taa)return true;
+    if(!content.post||!content.post->taa||content.post->taau)return true;
     if(!frame.opaqueTemporal||!frame.post||!frame.post->taaKernel)return false;
     auto& temporal=*frame.opaqueTemporal;auto& commands=*p.commandList.Get();const auto& settings=*content.post;
-    if(!CheckGraphicsResult(frame.post->taaKernel->RecordVelocity(commands,states,temporal.history,opaque,
+    ID3D12Resource* prepassVelocity=(frame.depthNormals&&frame.depthNormals->statistics.complete&&frame.depthNormals->target
+        &&frame.depthNormals->target->velocity&&frame.depthNormals->target->width==temporal.history.width
+        &&frame.depthNormals->target->height==temporal.history.height)?frame.depthNormals->target->velocity.Get():nullptr;
+    if(!prepassVelocity&&!CheckGraphicsResult(frame.post->taaKernel->RecordVelocity(commands,states,temporal.history,opaque,
         content.viewProjection,settings.taaCurrentClipFromWorld,settings.taaPreviousClipFromWorld,depth),text,"D3D12.TaaRecordFailed"))return false;
     D3D12TaaParameters parameters;parameters.staticBlend=settings.taaStaticBlend;parameters.dynamicBlend=settings.taaDynamicBlend;
     parameters.depthThreshold=settings.taaDepthThreshold;parameters.velocityThreshold=settings.taaVelocityThreshold;parameters.sharpen=settings.taaSharpen;
     parameters.historyValid=settings.taaHistoryValid&&temporal.history.frames>0&&temporal.lastSubmission==p.submittedFrames?1.f:0.f;
-    if(!CheckGraphicsResult(frame.post->taaKernel->Resolve(commands,states,temporal.history,color,depth,parameters),text,"D3D12.TaaRecordFailed"))return false;
+    if(!CheckGraphicsResult(frame.post->taaKernel->Resolve(commands,states,temporal.history,color,depth,parameters,prepassVelocity),text,"D3D12.TaaRecordFailed"))return false;
     auto& history=*temporal.history.historyColor[temporal.history.historyIndex].Get();
     if(!CheckGraphicsResult(states.Use(commands,history,D3D12_RESOURCE_STATE_COPY_SOURCE,"OpaqueTemporal.CopySource"),text,"D3D12.StateTrackingFailed")
         ||!CheckGraphicsResult(states.Use(commands,color,D3D12_RESOURCE_STATE_COPY_DEST,"OpaqueTemporal.CopyTarget"),text,"D3D12.StateTrackingFailed"))return false;

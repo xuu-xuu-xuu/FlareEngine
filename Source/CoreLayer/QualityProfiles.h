@@ -8,8 +8,8 @@
 namespace flare
 {
 inline constexpr std::array PlayerQualityIds{"project","performance","balanced","high"};
-inline constexpr std::array QualitySamplingIds{"scene","off","fxaa","taa","spatial4x"};
-enum class QualitySampling { Scene,Off,Fxaa,Taa,Spatial4x };
+inline constexpr std::array QualitySamplingIds{"scene","off","fxaa","taa","taau","spatial4x"};
+enum class QualitySampling { Scene,Off,Fxaa,Taa,Taau,Spatial4x };
 struct QualityProfile
 {
     QualitySampling sampling=QualitySampling::Fxaa;
