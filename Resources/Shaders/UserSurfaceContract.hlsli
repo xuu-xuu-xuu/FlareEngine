@@ -275,15 +275,12 @@ float FlareTraceScreenReflection(FlareSurfInput IN, float3 worldReflectDir, out 
     {
         float fragDist = max(1e-3, length(IN.cameraPos - IN.worldPos));
         float3 rtReflRgb = 0.0;
-        bool rtReflHit = false;
-        if (SampleRtTransparentReflection(IN.pixelPos, fragDist, rtReflRgb, rtReflHit))
+        float rtReflHitW = 0.0;
+        if (SampleRtTransparentReflection(IN.pixelPos, fragDist, rtReflRgb, rtReflHitW))
         {
-            if (rtReflHit)
-            {
+            if (rtReflHitW > 1e-4)
                 reflColor = rtReflRgb;
-                return 1.0;
-            }
-            return 0.0;
+            return rtReflHitW;
         }
     }
 #endif

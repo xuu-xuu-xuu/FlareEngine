@@ -509,7 +509,62 @@ fs::path ResolveAssetPath(const fs::path& rel)
     if (!ec && fs::exists(cwdPath, ec) && !ec) return cwdPath;
     return {};
 }
+UINT64 TrackedNeuralResourceSerial(const D3D12Presentation& p, const ID3D12Resource* res) noexcept
+{
+    if (!res) return 0;
+    if (p.states)
+    {
+        if (const auto rec = p.states->Find(*const_cast<ID3D12Resource*>(res)))
+            return rec->serial;
+    }
+    return static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(res));
+}
 } // namespace
+
+struct NeuralVisDescCacheKey
+{
+    UINT64 targetsSerial = 0;
+    UINT64 depthSerial = 0;
+    SIZE_T depthSrvPtr = 0;
+    UINT64 normalSerial = 0;
+    SIZE_T normalSrvPtr = 0;
+    UINT64 matSerial = 0;
+    SIZE_T matSrvPtr = 0;
+    UINT64 velSerial = 0;
+    SIZE_T velSrvPtr = 0;
+    UINT64 vHistSerial = 0;
+    UINT64 vScratchSerial = 0;
+    UINT64 vMomSerial = 0;
+    UINT64 visOutSerial = 0;
+    bool valid = false;
+    bool operator==(const NeuralVisDescCacheKey&) const = default;
+};
+
+struct NeuralIndDescCacheKey
+{
+    UINT64 targetsSerial = 0;
+    UINT64 depthSerial = 0;
+    SIZE_T depthSrvPtr = 0;
+    UINT64 normalSerial = 0;
+    SIZE_T normalSrvPtr = 0;
+    UINT64 matSerial = 0;
+    SIZE_T matSrvPtr = 0;
+    UINT64 velSerial = 0;
+    SIZE_T velSrvPtr = 0;
+    UINT64 sHistSerial = 0;
+    UINT64 gHistSerial = 0;
+    UINT64 sPreSerial = 0;
+    UINT64 gPreSerial = 0;
+    UINT64 hHistSerial = 0;
+    UINT64 momSerial = 0;
+    UINT64 sRawSerial = 0;
+    UINT64 gRawSerial = 0;
+    UINT64 hRawSerial = 0;
+    UINT64 specPing0Serial = 0;
+    UINT64 giPing0Serial = 0;
+    bool valid = false;
+    bool operator==(const NeuralIndDescCacheKey&) const = default;
+};
 
 struct D3D12RayTracingNeuralTargets
 {
@@ -520,6 +575,8 @@ struct D3D12RayTracingNeuralTargets
     ComPtr<ID3D12DescriptorHeap> descriptorHeap;
     ComPtr<ID3D12Resource> featBuf0; // 1/8 分辨率特征乒乓缓冲 A（阶段 1/2 复用，1080p 约 1.98 MiB）
     ComPtr<ID3D12Resource> featBuf1; // 1/8 分辨率特征乒乓缓冲 B（阶段 1/2 复用，1080p 约 1.98 MiB）
+    std::array<NeuralVisDescCacheKey, D3D12Presentation::frameCount> visDescCache{};
+    std::array<NeuralIndDescCacheKey, D3D12Presentation::frameCount> indDescCache{};
 };
 
 struct D3D12RayTracingNeuralSystem
@@ -966,21 +1023,35 @@ bool RecordD3D12RayTracingNeuralVisibility(D3D12Presentation& p,
     auto* vScratch = targets.visHistory[1u - currVis].Get(); // 已消费的旧历史槽，本帧零显存复用为 PassA 中间缓冲
     auto* vMom = targets.visMoments[currVis].Get();
 
-    WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p0, inc, depthTarget,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nullptr, 4, nt.featBuf0.Get(), nt.featBufBytes, nullptr, nullptr, nullptr, nullptr, vHist, vMom);
-    WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p1, inc, depthTarget,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nt.featBuf0.Get(), nt.featBufBytes, nt.featBuf1.Get(), nt.featBufBytes, nullptr, nullptr, nullptr, nullptr, vHist, vMom);
-    WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p2, inc, depthTarget,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nt.featBuf1.Get(), nt.featBufBytes, nt.featBuf0.Get(), nt.featBufBytes, nullptr, nullptr, nullptr, nullptr, vHist, vMom);
-    WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p3, inc, depthTarget,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nt.featBuf0.Get(), nt.featBufBytes, nullptr, 4, nullptr, nullptr, nullptr, nullptr, vHist, vMom, vScratch);
-    WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p4, inc, depthTarget,
-        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
-        nt.featBuf0.Get(), nt.featBufBytes, nullptr, 4, nullptr, nullptr, targets.visibility.Get(), nullptr, vScratch, vMom);
+    const NeuralVisDescCacheKey desiredVisKey{
+        targets.targetsSerial,
+        TrackedNeuralResourceSerial(p, depthTarget.depth.Get()), depthTarget.views ? depthTarget.views->Cpu(0).ptr : 0,
+        TrackedNeuralResourceSerial(p, depthTarget.normal.Get()), depthTarget.views ? depthTarget.views->Cpu(1).ptr : 0,
+        TrackedNeuralResourceSerial(p, depthTarget.material.Get()), (depthTarget.material && depthTarget.views) ? depthTarget.views->Cpu(2).ptr : 0,
+        TrackedNeuralResourceSerial(p, depthTarget.velocity.Get()), (depthTarget.velocity && depthTarget.velocityView) ? depthTarget.velocityView->Cpu(0).ptr : 0,
+        TrackedNeuralResourceSerial(p, vHist),
+        TrackedNeuralResourceSerial(p, vScratch),
+        TrackedNeuralResourceSerial(p, vMom),
+        TrackedNeuralResourceSerial(p, targets.visibility.Get()), true};
+    if (!(nt.visDescCache[slotIdx] == desiredVisKey))
+    {
+        WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p0, inc, depthTarget,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nullptr, 4, nt.featBuf0.Get(), nt.featBufBytes, nullptr, nullptr, nullptr, nullptr, vHist, vMom);
+        WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p1, inc, depthTarget,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nt.featBuf0.Get(), nt.featBufBytes, nt.featBuf1.Get(), nt.featBufBytes, nullptr, nullptr, nullptr, nullptr, vHist, vMom);
+        WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p2, inc, depthTarget,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nt.featBuf1.Get(), nt.featBufBytes, nt.featBuf0.Get(), nt.featBufBytes, nullptr, nullptr, nullptr, nullptr, vHist, vMom);
+        WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p3, inc, depthTarget,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nt.featBuf0.Get(), nt.featBufBytes, nullptr, 4, nullptr, nullptr, nullptr, nullptr, vHist, vMom, vScratch);
+        WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p4, inc, depthTarget,
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+            nt.featBuf0.Get(), nt.featBufBytes, nullptr, 4, nullptr, nullptr, targets.visibility.Get(), nullptr, vScratch, vMom);
+        nt.visDescCache[slotIdx] = desiredVisKey;
+    }
 
     ID3D12DescriptorHeap* heaps[]{nt.descriptorHeap.Get()};
     commands.SetDescriptorHeaps(1, heaps);
@@ -1111,27 +1182,43 @@ bool RecordD3D12RayTracingNeural(D3D12Presentation& p,
     auto* gRaw = targets.giReused.Get();
     auto* hRaw = targets.hitDistRaw.Get();
 
-    WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p0, inc, depthTarget,
-        sHist, gHist, hHist, mom, nullptr, nullptr, hRaw,
-        nullptr, 4, nt.featBuf0.Get(), nt.featBufBytes, nullptr, nullptr, nullptr);
-    WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p1, inc, depthTarget,
-        sHist, gHist, hHist, mom, nullptr, nullptr, nullptr,
-        nt.featBuf0.Get(), nt.featBufBytes, nt.featBuf1.Get(), nt.featBufBytes, nullptr, nullptr, nullptr);
-    WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p2, inc, depthTarget,
-        sHist, gHist, hHist, mom, nullptr, nullptr, nullptr,
-        nt.featBuf1.Get(), nt.featBufBytes, nt.featBuf0.Get(), nt.featBufBytes, nullptr, nullptr, nullptr);
-    WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p3, inc, depthTarget,
-        sHist, gHist, hHist, mom, nullptr, nullptr, nullptr,
-        nt.featBuf0.Get(), nt.featBufBytes, nt.featBuf1.Get(), nt.featBufBytes, nullptr, nullptr, nullptr);
-    // pPre: CSIndPassA (物理命中距离宽滤波 + Karis Spec + 去遮挡门控，读取 featBuf1 & sRaw/gRaw -> sPre/gPre)
-    WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), pPre, inc, depthTarget,
-        sHist, gHist, hHist, mom, sRaw, gRaw, nullptr,
-        nt.featBuf1.Get(), nt.featBufBytes, nullptr, 4, sPre, gPre, nullptr);
-    // p4: CSApplyNeuralKernel (PassB 收紧互补滤波 + GGX 各向异性 + Karis 解压 -> specPing[0], giPing[0]；不绑定与 specPing[0] 共享槽的 sRaw)
-    WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p4, inc, depthTarget,
-        sHist, gPre, hHist, mom, nullptr, nullptr, nullptr,
-        nt.featBuf1.Get(), nt.featBufBytes, nullptr, 4, targets.specPing[0].Get(), targets.giPing[0].Get(), nullptr,
-        sPre);
+    const NeuralIndDescCacheKey desiredIndKey{
+        targets.targetsSerial,
+        TrackedNeuralResourceSerial(p, depthTarget.depth.Get()), depthTarget.views ? depthTarget.views->Cpu(0).ptr : 0,
+        TrackedNeuralResourceSerial(p, depthTarget.normal.Get()), depthTarget.views ? depthTarget.views->Cpu(1).ptr : 0,
+        TrackedNeuralResourceSerial(p, depthTarget.material.Get()), (depthTarget.material && depthTarget.views) ? depthTarget.views->Cpu(2).ptr : 0,
+        TrackedNeuralResourceSerial(p, depthTarget.velocity.Get()), (depthTarget.velocity && depthTarget.velocityView) ? depthTarget.velocityView->Cpu(0).ptr : 0,
+        TrackedNeuralResourceSerial(p, sHist), TrackedNeuralResourceSerial(p, gHist),
+        TrackedNeuralResourceSerial(p, sPre), TrackedNeuralResourceSerial(p, gPre),
+        TrackedNeuralResourceSerial(p, hHist), TrackedNeuralResourceSerial(p, mom),
+        TrackedNeuralResourceSerial(p, sRaw), TrackedNeuralResourceSerial(p, gRaw), TrackedNeuralResourceSerial(p, hRaw),
+        TrackedNeuralResourceSerial(p, targets.specPing[0].Get()),
+        TrackedNeuralResourceSerial(p, targets.giPing[0].Get()), true};
+    if (!(nt.indDescCache[slotIdx] == desiredIndKey))
+    {
+        WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p0, inc, depthTarget,
+            sHist, gHist, hHist, mom, nullptr, nullptr, hRaw,
+            nullptr, 4, nt.featBuf0.Get(), nt.featBufBytes, nullptr, nullptr, nullptr);
+        WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p1, inc, depthTarget,
+            sHist, gHist, hHist, mom, nullptr, nullptr, nullptr,
+            nt.featBuf0.Get(), nt.featBufBytes, nt.featBuf1.Get(), nt.featBufBytes, nullptr, nullptr, nullptr);
+        WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p2, inc, depthTarget,
+            sHist, gHist, hHist, mom, nullptr, nullptr, nullptr,
+            nt.featBuf1.Get(), nt.featBufBytes, nt.featBuf0.Get(), nt.featBufBytes, nullptr, nullptr, nullptr);
+        WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p3, inc, depthTarget,
+            sHist, gHist, hHist, mom, nullptr, nullptr, nullptr,
+            nt.featBuf0.Get(), nt.featBufBytes, nt.featBuf1.Get(), nt.featBufBytes, nullptr, nullptr, nullptr);
+        // pPre: CSIndPassA (物理命中距离宽滤波 + Karis Spec + 去遮挡门控，读取 featBuf1 & sRaw/gRaw -> sPre/gPre)
+        WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), pPre, inc, depthTarget,
+            sHist, gHist, hHist, mom, sRaw, gRaw, nullptr,
+            nt.featBuf1.Get(), nt.featBufBytes, nullptr, 4, sPre, gPre, nullptr);
+        // p4: CSApplyNeuralKernel (PassB 收紧互补滤波 + GGX 各向异性 + Karis 解压 -> specPing[0], giPing[0]；不绑定与 specPing[0] 共享槽的 sRaw)
+        WriteNeuralPassDescriptors(*device.Get(), *nt.descriptorHeap.Get(), p4, inc, depthTarget,
+            sHist, gPre, hHist, mom, nullptr, nullptr, nullptr,
+            nt.featBuf1.Get(), nt.featBufBytes, nullptr, 4, targets.specPing[0].Get(), targets.giPing[0].Get(), nullptr,
+            sPre);
+        nt.indDescCache[slotIdx] = desiredIndKey;
+    }
 
     ID3D12DescriptorHeap* heaps[]{nt.descriptorHeap.Get()};
     commands.SetDescriptorHeaps(1, heaps);

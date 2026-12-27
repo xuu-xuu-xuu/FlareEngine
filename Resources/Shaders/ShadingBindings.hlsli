@@ -89,10 +89,10 @@ void SampleRtDirectLighting(float2 pixel,out float3 outDiffuse,out float3 outSpe
     }
 #endif
 }
-bool SampleRtTransparentReflection(float2 pixel,float fragDist,out float3 outRefl,out bool outHit)
+bool SampleRtTransparentReflection(float2 pixel,float fragDist,out float3 outRefl,out float outHitWeight)
 {
     outRefl=float3(0.0,0.0,0.0);
-    outHit=false;
+    outHitWeight=0.0;
     bool matched=false;
 #ifndef SE_DEPTH_NORMALS
     uint w=1,h=1;rtTransparentReflectionMap.GetDimensions(w,h);
@@ -106,8 +106,8 @@ bool SampleRtTransparentReflection(float2 pixel,float fragDist,out float3 outRef
             if(sd>0.0&&abs(sd-fragDist)<=max(0.06,fragDist*0.03))
             {
                 matched=true;
-                outHit=(s.a>0.0);
-                outRefl=outHit?max(s.rgb,0.0):float3(0.0,0.0,0.0);
+                outHitWeight=(s.a>0.0)?1.0:0.0;
+                outRefl=(s.a>0.0)?max(s.rgb,0.0):float3(0.0,0.0,0.0);
             }
         }
         else
@@ -137,8 +137,8 @@ bool SampleRtTransparentReflection(float2 pixel,float fragDist,out float3 outRef
             if(validW>1e-4)
             {
                 matched=true;
-                outHit=(hitW>1e-4);
-                outRefl=outHit?(rgbSum/validW):float3(0.0,0.0,0.0);
+                outHitWeight=(hitW>1e-4)?saturate(hitW/validW):0.0;
+                outRefl=(hitW>1e-4)?(rgbSum/hitW):float3(0.0,0.0,0.0);
             }
         }
     }

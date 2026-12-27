@@ -112,7 +112,7 @@ float3 SourceRadiance(int2 samplePixel,float3 samplePoint,float3 sampleNormal,fl
         float3 delta=ViewAt(PixelUv(texel),depth)-samplePoint;
         if(abs(dot(delta,sampleNormal))>max(.06,-samplePoint.z*.01)||dot(ViewNormal(texel),sampleNormal)<.75)continue;
         uint packedMat=(uint)round(saturate(sceneMaterial.Load(int3(texel,0)).a)*255.0);
-        float fraction=packedMat==0u?1.0:(1.0-min(1.0,float((packedMat-1u)/31u)*(1.0/7.0)));
+        float fraction=packedMat==0u?1.0:(1.0-min(1.0,float(min(packedMat-1u,247u)/31u)*(1.0/7.0)));
         color+=max(sceneRadiance.Load(int3(texel,0)).rgb,0)*fraction;
     }
     return color*.2;

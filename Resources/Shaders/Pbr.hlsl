@@ -366,8 +366,8 @@ float4 PSMain(PixelInput input,bool frontFace:SV_IsFrontFace):SV_TARGET
     if(blended)
     {
         float fragDistT=max(1e-3,length(cameraPosition.xyz-input.worldPosition));
-        float3 rtTransRgb=0.0;bool rtTransHit=false;
-        if(SampleRtTransparentReflection(input.position.xy,fragDistT,rtTransRgb,rtTransHit)&&rtTransHit)
+        float3 rtTransRgb=0.0;float rtTransHitW=0.0;
+        if(SampleRtTransparentReflection(input.position.xy,fragDistT,rtTransRgb,rtTransHitW)&&rtTransHitW>1e-4)
         {
             float nvT=saturate(dot(n,v));
             float dielectricF0T=abs(specularLevel-0.5)>1e-5?(0.08*saturate(specularLevel)):0.04;
@@ -384,7 +384,7 @@ float4 PSMain(PixelInput input,bool frontFace:SV_IsFrontFace):SV_TARGET
 #ifdef SE_MATERIAL_SURFACE
             alphaComp=1.0/max(coverageAlpha,0.18);
 #endif
-            lit+=max(rtTransRgb-envBaseT*roughFadeT,0.0)*fresnelT*alphaComp;
+            lit+=max(rtTransRgb-envBaseT*roughFadeT,0.0)*(fresnelT*alphaComp*rtTransHitW);
         }
     }
 #endif

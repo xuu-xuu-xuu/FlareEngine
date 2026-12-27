@@ -98,6 +98,30 @@ struct D3D12TransientAliasSlot
         }
     }
 };
+struct D3D12AliasedMemberLease
+{
+    std::shared_ptr<D3D12TransientAliasSlot> slot;
+    UINT64 bytes=0;
+    ~D3D12AliasedMemberLease()
+    {
+        if(!slot)return;
+        if(slot->memberCount>0)--slot->memberCount;
+        slot->memberBytesSum=(slot->memberBytesSum>=bytes)?(slot->memberBytesSum-bytes):0;
+        const UINT64 slotBytes=(slot->lease)?slot->lease->info.bytes:0;
+        const UINT64 newSaved=(slot->memberBytesSum>slotBytes)?(slot->memberBytesSum-slotBytes):0;
+        if(slot->owner)
+        {
+            if(slot->owner->stats.aliasedResources>0)--slot->owner->stats.aliasedResources;
+            if(newSaved>=slot->savedBytes)slot->owner->stats.aliasedSavedBytes+=(newSaved-slot->savedBytes);
+            else
+            {
+                const UINT64 diff=slot->savedBytes-newSaved;
+                slot->owner->stats.aliasedSavedBytes=(slot->owner->stats.aliasedSavedBytes>=diff)?(slot->owner->stats.aliasedSavedBytes-diff):0;
+            }
+        }
+        slot->savedBytes=newSaved;
+    }
+};
 D3D12MemoryAllocator::D3D12MemoryAllocator(ID3D12Device& device,std::shared_ptr<D3D12StateRegistry> states)
     :impl_(std::make_shared<Impl>(device,std::move(states))){}
 bool D3D12MemoryAllocator::Configure(flare::rhi::MemorySettings settings)
@@ -278,10 +302,17 @@ HRESULT D3D12MemoryAllocator::CreateAliasedResource(const std::shared_ptr<D3D12T
     hr=p.states->RegisterAliased(*candidate.Get(),slot->state,initial,name);
     if(FAILED(hr))return hr;
 
-    auto* holder=new Holder<D3D12TransientAliasSlot>(slot);
+    auto memberLease=std::make_shared<D3D12AliasedMemberLease>();
+    memberLease->slot=slot;
+    memberLease->bytes=alloc.SizeInBytes;
+    auto* holder=new Holder<D3D12AliasedMemberLease>(memberLease);
     hr=candidate->SetPrivateDataInterface(aliasedMemberId,holder);
     holder->Release();
-    if(FAILED(hr))return hr;
+    if(FAILED(hr))
+    {
+        memberLease->slot.reset();
+        return hr;
+    }
 
     ++p.stats.resourceCreations;
     ++p.stats.aliasedResources;

@@ -41,7 +41,7 @@ constexpr UINT PassSrvCount = 18; // t2..t19 (t17=sceneVelocity, t18=rtLights, t
 constexpr UINT PassUavCount = 8;  // u0..u7  (u5/u6=R32_UINT, u7=rtReservoirOut)
 constexpr UINT PassStride = PassSrvCount + PassUavCount;
 constexpr UINT MeshTableCount = MaxUniqueRtMeshes * 4; // 512 VB + 512 IB + 512 Albedo + 512 MetallicRoughness
-constexpr UINT TotalPassCount = 17;                    // 0..4 vis, 5..11 ind, 12..15 ReSTIR DI, 16 trans refl
+constexpr UINT TotalPassCount = 20;                    // 0..4 vis, 5..11 ind, 12..15 ReSTIR DI, 16..17 trans refl, 18 light tiles, 19 geom dummy
 constexpr UINT CompositeSrvBase = MeshTableCount + TotalPassCount * PassStride;
 constexpr UINT MaxGeomPrePasses = 256;
 constexpr UINT GeomStride = 3; // t20=srcVb, t21=skinPalette, u8=dstVb
@@ -56,7 +56,7 @@ constexpr std::size_t MaxShaderFileBytes = 16 * 1024 * 1024;
 D3D12RayTracingDatasetCapture* gDatasetCapture = nullptr;
 #endif
 
-constexpr UINT ComputeStageCount = 15;
+constexpr UINT ComputeStageCount = 17;
 constexpr const wchar_t* ComputeEntryNames[ComputeStageCount]{
     L"CSTraceVisibility",
     L"CSTemporalVisibility",
@@ -72,7 +72,9 @@ constexpr const wchar_t* ComputeEntryNames[ComputeStageCount]{
     L"CSRestirDiTemporal",
     L"CSRestirDiSpatial",
     L"CSRestirDiDenoise",
-    L"CSRestirDiSpatialFilter"};
+    L"CSRestirDiSpatialFilter",
+    L"CSFilterTransparentReflections",
+    L"CSBuildLightTiles"};
 
 enum ComputeStage : UINT
 {
@@ -90,7 +92,9 @@ enum ComputeStage : UINT
     StageRestirDiTemporal = 11,
     StageRestirDiSpatial = 12,
     StageRestirDiDenoise = 13,
-    StageRestirDiSpatialFilter = 14
+    StageRestirDiSpatialFilter = 14,
+    StageFilterTransparentRefl = 15,
+    StageBuildLightTiles = 16
 };
 
 UINT64 AlignUp(UINT64 value, UINT64 alignment) noexcept
@@ -311,7 +315,7 @@ Json MakeRtShaderIdentity(std::span<const std::uint8_t> sourceBytes)
     const auto sha = flare::Sha256(sourceBytes);
     if (sha.empty()) return {};
     return {
-        {"schema", 6},
+        {"schema", 7},
         {"kind", "dxr11-hybrid-rt"},
         {"constants_bytes", sizeof(D3D12RayTracingConstants)},
         {"instance_bytes", sizeof(D3D12RayTracingInstanceData)},
@@ -522,6 +526,75 @@ struct UniqueMeshBinding
     DXGI_FORMAT indexFormat = DXGI_FORMAT_R32_UINT;
 };
 
+struct CommonSceneDescKey
+{
+    UINT64 targetsSerial = 0;
+    UINT64 depthSerial = 0;
+    SIZE_T depthSrvPtr = 0;
+    UINT64 normalSerial = 0;
+    SIZE_T normalSrvPtr = 0;
+    UINT64 materialSerial = 0;
+    SIZE_T materialSrvPtr = 0;
+    UINT64 velocitySerial = 0;
+    SIZE_T velocitySrvPtr = 0;
+    UINT64 envCubeSerial = 0;
+    SIZE_T envCubeSrvPtr = 0;
+    UINT envCubeMip = 0;
+    UINT64 envBrdfSerial = 0;
+    SIZE_T envBrdfSrvPtr = 0;
+    UINT envBrdfMip = 0;
+    UINT64 sourceHdrSerial = 0;
+    bool operator==(const CommonSceneDescKey&) const = default;
+};
+
+struct VisDescCacheKey
+{
+    CommonSceneDescKey scene{};
+    UINT currVis = 0;
+    UINT64 aoFallbackSerial = 0;
+    UINT64 visScratchSerial = 0;
+    bool valid = false;
+    bool operator==(const VisDescCacheKey&) const = default;
+};
+
+struct DiDescCacheKey
+{
+    CommonSceneDescKey scene{};
+    UINT64 diReservoirSerial = 0;
+    UINT prevDi = 0;
+    UINT prevGeomSlot = 0;
+    UINT currGeomSlot = 0;
+    bool rawDiMode = false;
+    bool diWriteGeom = false;
+    bool useCheckerboard = false;
+    bool useLightTiles = false;
+    bool valid = false;
+    bool operator==(const DiDescCacheKey&) const = default;
+};
+
+struct IndDescCacheKey
+{
+    CommonSceneDescKey scene{};
+    UINT currInd = 0;
+    bool runRestirGi = false;
+    bool runRestirSpec = false;
+    bool rawOnlyMode = false;
+    UINT64 specPing1Serial = 0;
+    UINT64 giPing1Serial = 0;
+    bool valid = false;
+    bool operator==(const IndDescCacheKey&) const = default;
+};
+
+struct TransDescCacheKey
+{
+    CommonSceneDescKey scene{};
+    UINT64 transDepthSerial = 0;
+    UINT64 transNormalSerial = 0;
+    UINT64 transReflSerial = 0;
+    bool valid = false;
+    bool operator==(const TransDescCacheKey&) const = default;
+};
+
 struct FrameSlotResources
 {
     ComPtr<ID3D12Resource> tlas;
@@ -529,6 +602,10 @@ struct FrameSlotResources
     ComPtr<ID3D12DescriptorHeap> descriptors;
     UINT descriptorIncrement = 0;
     UINT prevUniqueMeshCount = 0;
+    VisDescCacheKey visDescCache{};
+    DiDescCacheKey diDescCache{};
+    IndDescCacheKey indDescCache{};
+    TransDescCacheKey transDescCache{};
     ComPtr<ID3D12QueryHeap> timestampHeap;
     ComPtr<ID3D12Resource> timestampReadback;
     UINT64 timestampFence = 0;
@@ -960,6 +1037,10 @@ void ResetD3D12RayTracingTargets(D3D12Presentation& presentation)
         slot.pendingBlasBuilds.clear();
         slot.uniqueMeshes.clear();
         slot.frameLeases.clear();
+        slot.visDescCache = {};
+        slot.diDescCache = {};
+        slot.indDescCache = {};
+        slot.transDescCache = {};
         slot.requiredScratchBytes = 0;
         slot.timestampFence = 0;
         slot.timestampHadVis = false;
@@ -971,6 +1052,23 @@ void ResetD3D12RayTracingTargets(D3D12Presentation& presentation)
 
 namespace
 {
+UINT64 NextRayTracingTargetsSerial() noexcept
+{
+    static std::atomic<UINT64> sTargetsSerial{1};
+    return sTargetsSerial.fetch_add(1, std::memory_order_relaxed);
+}
+
+UINT64 TrackedResourceSerial(const D3D12Presentation& p, const ID3D12Resource* res) noexcept
+{
+    if (!res) return 0;
+    if (p.states)
+    {
+        if (const auto rec = p.states->Find(*const_cast<ID3D12Resource*>(res)))
+            return rec->serial;
+    }
+    return static_cast<UINT64>(reinterpret_cast<std::uintptr_t>(res));
+}
+
 bool EnsureRayTracingTargets(D3D12Presentation& p, ID3D12Device& device,
     UINT width, UINT height, UINT visW, UINT visH, UINT visRawW, UINT halfW, UINT halfH,
     std::shared_ptr<D3D12RayTracingTargets>& output, const Localization& text)
@@ -989,6 +1087,7 @@ bool EnsureRayTracingTargets(D3D12Presentation& p, ID3D12Device& device,
     }
 
     auto next = std::make_shared<D3D12RayTracingTargets>();
+    next->targetsSerial = NextRayTracingTargetsSerial();
     next->width = width;
     next->height = height;
     next->visWidth = visW;
@@ -1034,10 +1133,13 @@ bool EnsureRayTracingTargets(D3D12Presentation& p, ID3D12Device& device,
     const UINT visAllocW = (std::max)(visRawW, visW);
     const UINT diHalfW = (std::max)(1u, (visW + 1u) / 2u);
     const UINT diHalfH = (std::max)(1u, visH);
+    const UINT diTileTexW = ((std::max)(1u, (visW + 15u) / 16u)) * 16u;
+    const UINT diTileTexH = (std::max)(1u, (visH + 15u) / 16u);
     const D3D12_RESOURCE_DESC visRawDesc = makeDesc2d(visAllocW, visH, DXGI_FORMAT_R8G8B8A8_UNORM, uavFlag);
     const D3D12_RESOURCE_DESC sourceHdrDesc = makeDesc2d(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE);
     const D3D12_RESOURCE_DESC diTempDesc = makeDesc2d((std::max)(1u, visW), diHalfH, DXGI_FORMAT_R32G32_UINT, uavFlag);
     const D3D12_RESOURCE_DESC diHalfDesc = makeDesc2d(diHalfW, diHalfH, DXGI_FORMAT_R11G11B10_FLOAT, uavFlag);
+    const D3D12_RESOURCE_DESC diTilesDesc = makeDesc2d(diTileTexW, diTileTexH, DXGI_FORMAT_R32_UINT, uavFlag);
     const D3D12_RESOURCE_DESC specHalfDesc = makeDesc2d(halfW, halfH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag);
     const D3D12_RESOURCE_DESC giHalfDesc = makeDesc2d(halfW, halfH, DXGI_FORMAT_R11G11B10_FLOAT, uavFlag);
     const D3D12_RESOURCE_DESC hitNormDesc = makeDesc2d(halfW, halfH, DXGI_FORMAT_R8G8B8A8_UNORM, uavFlag);
@@ -1055,12 +1157,13 @@ bool EnsureRayTracingTargets(D3D12Presentation& p, ID3D12Device& device,
         const auto aGiHalf   = device.GetResourceAllocationInfo(0, 1, &giHalfDesc);
         const auto aHitNorm  = device.GetResourceAllocationInfo(0, 1, &hitNormDesc);
         const auto aDiHalf   = device.GetResourceAllocationInfo(0, 1, &diHalfDesc);
+        const auto aDiTiles  = device.GetResourceAllocationInfo(0, 1, &diTilesDesc);
         const UINT64 halfAlignA = (std::max)({UINT64{D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT},
             aSpecHalf.Alignment, aDiHalf.Alignment});
         const UINT64 halfBytesA = AlignUp((std::max)(aSpecHalf.SizeInBytes, aDiHalf.SizeInBytes), halfAlignA);
         const UINT64 halfAlignB = (std::max)({UINT64{D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT},
-            aGiHalf.Alignment, aHitNorm.Alignment, aDiHalf.Alignment});
-        const UINT64 halfBytesB = AlignUp((std::max)({aGiHalf.SizeInBytes, aHitNorm.SizeInBytes, aDiHalf.SizeInBytes}), halfAlignB);
+            aGiHalf.Alignment, aHitNorm.Alignment, aDiHalf.Alignment, aDiTiles.Alignment});
+        const UINT64 halfBytesB = AlignUp((std::max)({aGiHalf.SizeInBytes, aHitNorm.SizeInBytes, aDiHalf.SizeInBytes, aDiTiles.SizeInBytes}), halfAlignB);
 
         if (!CheckGraphicsResult(p.memory->CreateTransientSlot(slotBytes, slotAlign,
                 D3D12MemoryCategory::Texture, next->transientTexSlot, "RT.TransientTexSlot"),
@@ -1203,6 +1306,7 @@ bool SyncRayTracingSvgfScratch(D3D12Presentation& p, D3D12RayTracingTargets& tar
             }
             targets.visScratchBytes = bytes;
             targets.allocatedBytes += bytes;
+            targets.targetsSerial = NextRayTracingTargetsSerial();
         }
     }
     else if (targets.visScratch)
@@ -1211,6 +1315,7 @@ bool SyncRayTracingSvgfScratch(D3D12Presentation& p, D3D12RayTracingTargets& tar
         targets.allocatedBytes = (targets.allocatedBytes >= targets.visScratchBytes)
             ? (targets.allocatedBytes - targets.visScratchBytes) : 0ull;
         targets.visScratchBytes = 0;
+        targets.targetsSerial = NextRayTracingTargetsSerial();
     }
 
     if (needIndPing1)
@@ -1218,20 +1323,22 @@ bool SyncRayTracingSvgfScratch(D3D12Presentation& p, D3D12RayTracingTargets& tar
         if (!targets.specPing[1] || !targets.giPing[1])
         {
             UINT64 bytes = 0;
-            if (!targets.specPing[1]
-                && !makeTex(targets.halfWidth, targets.halfHeight, DXGI_FORMAT_R16G16B16A16_FLOAT,
-                    targets.specPing[1], bytes, "RT.SpecPingB"))
+            ComPtr<ID3D12Resource> newSpecPing1 = targets.specPing[1];
+            ComPtr<ID3D12Resource> newGiPing1 = targets.giPing[1];
+            if ((!newSpecPing1
+                    && !makeTex(targets.halfWidth, targets.halfHeight, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        newSpecPing1, bytes, "RT.SpecPingB"))
+                || (!newGiPing1
+                    && !makeTex(targets.halfWidth, targets.halfHeight, DXGI_FORMAT_R11G11B10_FLOAT,
+                        newGiPing1, bytes, "RT.GiPingB")))
             {
                 return false;
             }
-            if (!targets.giPing[1]
-                && !makeTex(targets.halfWidth, targets.halfHeight, DXGI_FORMAT_R11G11B10_FLOAT,
-                    targets.giPing[1], bytes, "RT.GiPingB"))
-            {
-                return false;
-            }
+            targets.specPing[1] = std::move(newSpecPing1);
+            targets.giPing[1] = std::move(newGiPing1);
             targets.indSvgfPingBytes += bytes;
             targets.allocatedBytes += bytes;
+            targets.targetsSerial = NextRayTracingTargetsSerial();
         }
     }
     else if (targets.specPing[1] || targets.giPing[1])
@@ -1241,6 +1348,7 @@ bool SyncRayTracingSvgfScratch(D3D12Presentation& p, D3D12RayTracingTargets& tar
         targets.allocatedBytes = (targets.allocatedBytes >= targets.indSvgfPingBytes)
             ? (targets.allocatedBytes - targets.indSvgfPingBytes) : 0ull;
         targets.indSvgfPingBytes = 0;
+        targets.targetsSerial = NextRayTracingTargetsSerial();
     }
     return true;
 }
@@ -1301,6 +1409,8 @@ bool SyncRayTracingExtraTargets(D3D12Presentation& p, ID3D12Device& device, D3D1
             }
 
             bool halfOk = false;
+            const UINT diTileTexW = ((std::max)(1u, (diW + 15u) / 16u)) * 16u;
+            const UINT diTileTexH = (std::max)(1u, (diH + 15u) / 16u);
             if (targets.transientHalfSlotA && targets.transientHalfSlotB)
             {
                 D3D12_RESOURCE_DESC diHalfDesc{};
@@ -1311,17 +1421,27 @@ bool SyncRayTracingExtraTargets(D3D12Presentation& p, ID3D12Device& device, D3D1
                 diHalfDesc.Format = DXGI_FORMAT_R11G11B10_FLOAT;
                 diHalfDesc.SampleDesc = {1, 0};
                 diHalfDesc.Flags = uavFlag;
+
+                D3D12_RESOURCE_DESC diTilesDesc = diHalfDesc;
+                diTilesDesc.Width = diTileTexW;
+                diTilesDesc.Height = diTileTexH;
+                diTilesDesc.Format = DXGI_FORMAT_R32_UINT;
+
                 halfOk = CheckGraphicsResult(p.memory->CreateAliasedResource(targets.transientHalfSlotA, 0,
                     diHalfDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, targets.diHalfDiff, "RT.DiHalfDiff"),
                     text, "D3D12.PostTargetsFailed")
                     && CheckGraphicsResult(p.memory->CreateAliasedResource(targets.transientHalfSlotB, 0,
                         diHalfDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, targets.diHalfSpec, "RT.DiHalfSpec"),
+                        text, "D3D12.PostTargetsFailed")
+                    && CheckGraphicsResult(p.memory->CreateAliasedResource(targets.transientHalfSlotB, 0,
+                        diTilesDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, targets.diLightTiles, "RT.DiLightTiles"),
                         text, "D3D12.PostTargetsFailed");
             }
             else
             {
                 halfOk = makeTex(diHalfW, diH, DXGI_FORMAT_R11G11B10_FLOAT, uavFlag, nullptr, targets.diHalfDiff, bytes, "RT.DiHalfDiff")
-                    && makeTex(diHalfW, diH, DXGI_FORMAT_R11G11B10_FLOAT, uavFlag, nullptr, targets.diHalfSpec, bytes, "RT.DiHalfSpec");
+                    && makeTex(diHalfW, diH, DXGI_FORMAT_R11G11B10_FLOAT, uavFlag, nullptr, targets.diHalfSpec, bytes, "RT.DiHalfSpec")
+                    && makeTex(diTileTexW, diTileTexH, DXGI_FORMAT_R32_UINT, uavFlag, nullptr, targets.diLightTiles, bytes, "RT.DiLightTiles");
             }
 
             if (!tempOk || !halfOk
@@ -1332,6 +1452,16 @@ bool SyncRayTracingExtraTargets(D3D12Presentation& p, ID3D12Device& device, D3D1
                 || !makeTex(diW, diH, DXGI_FORMAT_R11G11B10_FLOAT, uavFlag, nullptr, targets.diSpecHistory[1], bytes, "RT.DiSpecHistB")
                 || !CheckGraphicsResult(p.srvPool->Allocate(4, targets.directGraphicsSrvs), text, "D3D12.DescriptorCapacityExceeded"))
             {
+                targets.diHalfDiff.Reset();
+                targets.diHalfSpec.Reset();
+                targets.diLightTiles.Reset();
+                targets.diReservoir.Reset();
+                targets.diReservoirTemp.Reset();
+                targets.diDiffHistory[0].Reset();
+                targets.diDiffHistory[1].Reset();
+                targets.diSpecHistory[0].Reset();
+                targets.diSpecHistory[1].Reset();
+                targets.directGraphicsSrvs.reset();
                 return false;
             }
             D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -1349,6 +1479,7 @@ bool SyncRayTracingExtraTargets(D3D12Presentation& p, ID3D12Device& device, D3D1
             targets.directSpecular = targets.diSpecHistory[0];
             targets.restirDiAllocatedBytes = bytes;
             targets.allocatedBytes += bytes;
+            targets.targetsSerial = NextRayTracingTargetsSerial();
         }
     }
     else if (targets.diReservoir)
@@ -1358,6 +1489,7 @@ bool SyncRayTracingExtraTargets(D3D12Presentation& p, ID3D12Device& device, D3D1
         auto retire = [&](ComPtr<ID3D12Resource>& r) { if (r) retiring.emplace_back(retireFence, std::move(r)); };
         retire(targets.diHalfDiff);
         retire(targets.diHalfSpec);
+        retire(targets.diLightTiles);
         retire(targets.diReservoir);
         retire(targets.diReservoirTemp);
         retire(targets.diDiffHistory[0]);
@@ -1369,6 +1501,7 @@ bool SyncRayTracingExtraTargets(D3D12Presentation& p, ID3D12Device& device, D3D1
         targets.allocatedBytes = (targets.allocatedBytes >= targets.restirDiAllocatedBytes)
             ? (targets.allocatedBytes - targets.restirDiAllocatedBytes) : 0ull;
         targets.restirDiAllocatedBytes = 0;
+        targets.targetsSerial = NextRayTracingTargetsSerial();
     }
 
     if (needTransRefl)
@@ -1378,8 +1511,8 @@ bool SyncRayTracingExtraTargets(D3D12Presentation& p, ID3D12Device& device, D3D1
             UINT64 bytes = 0;
             D3D12_CLEAR_VALUE packedZeroClear{};
             packedZeroClear.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
-            const UINT trW = (std::max)(1u, targets.visWidth);
-            const UINT trH = (std::max)(1u, targets.visHeight);
+            const UINT trW = (std::max)(1u, targets.halfWidth);
+            const UINT trH = (std::max)(1u, targets.halfHeight);
             if (!makeTex(targets.width, targets.height, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, nullptr, targets.transDepth, bytes, "RT.TransDepth")
                 || !makeTex(targets.width, targets.height, DXGI_FORMAT_R10G10B10A2_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, &packedZeroClear, targets.transNormal, bytes, "RT.TransNormalRough")
                 || !makeTex(trW, trH, DXGI_FORMAT_R16G16B16A16_FLOAT, uavFlag, nullptr, targets.transparentReflection, bytes, "RT.TransparentReflection")
@@ -1387,6 +1520,12 @@ bool SyncRayTracingExtraTargets(D3D12Presentation& p, ID3D12Device& device, D3D1
                 || !CheckGraphicsResult(p.rtvPool->Allocate(1, targets.transRtv), text, "D3D12.DescriptorCapacityExceeded")
                 || !CheckGraphicsResult(p.srvPool->Allocate(1, targets.transGraphicsSrv), text, "D3D12.DescriptorCapacityExceeded"))
             {
+                targets.transDepth.Reset();
+                targets.transNormal.Reset();
+                targets.transparentReflection.Reset();
+                targets.transDsv.reset();
+                targets.transRtv.reset();
+                targets.transGraphicsSrv.reset();
                 return false;
             }
             D3D12_DEPTH_STENCIL_VIEW_DESC dsv{};
@@ -1403,6 +1542,7 @@ bool SyncRayTracingExtraTargets(D3D12Presentation& p, ID3D12Device& device, D3D1
             device.CreateShaderResourceView(targets.transparentReflection.Get(), &srv, targets.transGraphicsSrv->Cpu(0));
             targets.transAllocatedBytes = bytes;
             targets.allocatedBytes += bytes;
+            targets.targetsSerial = NextRayTracingTargetsSerial();
         }
     }
     else if (targets.transparentReflection)
@@ -1417,6 +1557,7 @@ bool SyncRayTracingExtraTargets(D3D12Presentation& p, ID3D12Device& device, D3D1
         targets.allocatedBytes = (targets.allocatedBytes >= targets.transAllocatedBytes)
             ? (targets.allocatedBytes - targets.transAllocatedBytes) : 0ull;
         targets.transAllocatedBytes = 0;
+        targets.targetsSerial = NextRayTracingTargetsSerial();
     }
     return true;
 }
@@ -1830,6 +1971,10 @@ bool PrepareD3D12RayTracing(D3D12Presentation& p,
         slot.pendingBlasBuilds.clear();
         slot.uniqueMeshes.clear();
         slot.frameLeases.clear();
+        slot.visDescCache = {};
+        slot.diDescCache = {};
+        slot.indDescCache = {};
+        slot.transDescCache = {};
         slot.requiredScratchBytes = 0;
         frame.rayTracing.reset();
         stats.valid = stats.aoValid = stats.shadowsValid = stats.reflectionsValid = stats.giValid = false;
@@ -2218,9 +2363,11 @@ bool PrepareD3D12RayTracing(D3D12Presentation& p,
                     if (sys.normalMatrixCache.size() >= 8192u)
                         sys.normalMatrixCache.clear();
                     NormalMatrixEntry entry{};
-                    if (const auto invWorld = flare::Inverse(world); invWorld && flare::IsFinite(*invWorld))
+                    flare::Mat4 rotScale = world;
+                    rotScale(0, 3) = rotScale(1, 3) = rotScale(2, 3) = 0.f;
+                    if (const auto invRotScale = flare::Inverse(rotScale); invRotScale && flare::IsFinite(*invRotScale))
                     {
-                        const flare::Mat4 normalMat = flare::Transpose(*invWorld);
+                        const flare::Mat4 normalMat = flare::Transpose(*invRotScale);
                         entry.invertible = true;
                         entry.row0 = {normalMat(0, 0), normalMat(0, 1), normalMat(0, 2)};
                         entry.row1 = {normalMat(1, 0), normalMat(1, 1), normalMat(1, 2)};
@@ -2422,6 +2569,69 @@ bool PrepareD3D12RayTracing(D3D12Presentation& p,
         device->CreateShaderResourceView(nullptr, &nullRawSrv, cpuInit(GeomTableBase + 0));
         device->CreateShaderResourceView(nullptr, &nullRawSrv, cpuInit(GeomTableBase + 1));
         device->CreateUnorderedAccessView(nullptr, nullptr, &nullRawUav, cpuInit(GeomTableBase + 2));
+
+        // 预初始化几何预处理专用的独立空描述符表 (Pass 19)，避免动态蒙皮逐帧覆写 Pass 0 缓存表。
+        const UINT geomDummyBase = MeshTableCount + 19u * PassStride;
+        D3D12_SHADER_RESOURCE_VIEW_DESC nullSrvF32{};
+        nullSrvF32.Format = DXGI_FORMAT_R32_FLOAT;
+        nullSrvF32.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        nullSrvF32.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        nullSrvF32.Texture2D.MipLevels = 1;
+        D3D12_SHADER_RESOURCE_VIEW_DESC nullSrvRg16 = nullSrvF32;
+        nullSrvRg16.Format = DXGI_FORMAT_R16G16_FLOAT;
+        D3D12_SHADER_RESOURCE_VIEW_DESC nullSrvRgba16 = nullSrvF32;
+        nullSrvRgba16.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        D3D12_SHADER_RESOURCE_VIEW_DESC nullCube{};
+        nullCube.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        nullCube.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+        nullCube.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        nullCube.TextureCube.MipLevels = 1;
+        D3D12_SHADER_RESOURCE_VIEW_DESC nullLights{};
+        nullLights.Format = DXGI_FORMAT_UNKNOWN;
+        nullLights.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        nullLights.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        nullLights.Buffer.StructureByteStride = sizeof(rhi::RtPolymorphicLight);
+        nullLights.Buffer.NumElements = 1;
+        device->CreateShaderResourceView(nullptr, &nullSrvF32, cpuInit(geomDummyBase + 0));
+        device->CreateShaderResourceView(nullptr, &nullSrvRg16, cpuInit(geomDummyBase + 1));
+        device->CreateShaderResourceView(nullptr, &nullTex, cpuInit(geomDummyBase + 2));
+        device->CreateShaderResourceView(nullptr, &nullSrvRgba16, cpuInit(geomDummyBase + 3));
+        device->CreateShaderResourceView(nullptr, &nullCube, cpuInit(geomDummyBase + 4));
+        device->CreateShaderResourceView(nullptr, &nullSrvRg16, cpuInit(geomDummyBase + 5));
+        device->CreateShaderResourceView(nullptr, &nullSrvRg16, cpuInit(geomDummyBase + 15));
+        device->CreateShaderResourceView(nullptr, &nullLights, cpuInit(geomDummyBase + 16));
+        D3D12_SHADER_RESOURCE_VIEW_DESC nullSrvU = nullSrvF32;
+        nullSrvU.Format = DXGI_FORMAT_R32_UINT;
+        D3D12_SHADER_RESOURCE_VIEW_DESC nullSrvU2 = nullSrvF32;
+        nullSrvU2.Format = DXGI_FORMAT_R32G32_UINT;
+        for (UINT s = 6; s < 10; ++s) device->CreateShaderResourceView(nullptr, &nullSrvRgba16, cpuInit(geomDummyBase + s));
+        for (UINT s = 10; s < 12; ++s) device->CreateShaderResourceView(nullptr, &nullSrvRg16, cpuInit(geomDummyBase + s));
+        device->CreateShaderResourceView(nullptr, &nullSrvRgba16, cpuInit(geomDummyBase + 12));
+        device->CreateShaderResourceView(nullptr, &nullSrvU, cpuInit(geomDummyBase + 13));
+        device->CreateShaderResourceView(nullptr, &nullSrvU, cpuInit(geomDummyBase + 14));
+        device->CreateShaderResourceView(nullptr, &nullSrvU2, cpuInit(geomDummyBase + 17));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC nullUav4{};
+        nullUav4.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        nullUav4.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        for (UINT u = 0; u < 3; ++u) device->CreateUnorderedAccessView(nullptr, nullptr, &nullUav4, cpuInit(geomDummyBase + PassSrvCount + u));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC nullUav2{};
+        nullUav2.Format = DXGI_FORMAT_R16G16_FLOAT;
+        nullUav2.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device->CreateUnorderedAccessView(nullptr, nullptr, &nullUav2, cpuInit(geomDummyBase + PassSrvCount + 3));
+        device->CreateUnorderedAccessView(nullptr, nullptr, &nullRawUav, cpuInit(geomDummyBase + PassSrvCount + 4));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC nullUavU{};
+        nullUavU.Format = DXGI_FORMAT_R32_UINT;
+        nullUavU.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device->CreateUnorderedAccessView(nullptr, nullptr, &nullUavU, cpuInit(geomDummyBase + PassSrvCount + 5));
+        device->CreateUnorderedAccessView(nullptr, nullptr, &nullUavU, cpuInit(geomDummyBase + PassSrvCount + 6));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC nullUavU2{};
+        nullUavU2.Format = DXGI_FORMAT_R32G32_UINT;
+        nullUavU2.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device->CreateUnorderedAccessView(nullptr, nullptr, &nullUavU2, cpuInit(geomDummyBase + PassSrvCount + 7));
+        slot.visDescCache = {};
+        slot.diDescCache = {};
+        slot.indDescCache = {};
+        slot.transDescCache = {};
     }
 
     auto candidate = std::make_shared<D3D12RayTracingFrame>();
@@ -2661,9 +2871,57 @@ bool PrepareD3D12RayTracing(D3D12Presentation& p,
 
 namespace
 {
+CommonSceneDescKey MakeCommonSceneDescKey(const D3D12Presentation& p,
+    const D3D12FrameContent& content,
+    const D3D12DepthNormalTarget& depthTarget, const D3D12RayTracingTargets& targets,
+    const ID3D12Resource* sourceHdr) noexcept
+{
+    CommonSceneDescKey k{};
+    k.targetsSerial = targets.targetsSerial;
+    k.depthSerial = TrackedResourceSerial(p, depthTarget.depth.Get());
+    k.depthSrvPtr = depthTarget.views ? depthTarget.views->Cpu(0).ptr : 0;
+    k.normalSerial = TrackedResourceSerial(p, depthTarget.normal.Get());
+    k.normalSrvPtr = depthTarget.views ? depthTarget.views->Cpu(1).ptr : 0;
+    k.materialSerial = TrackedResourceSerial(p, depthTarget.material.Get());
+    k.materialSrvPtr = (depthTarget.material && depthTarget.views) ? depthTarget.views->Cpu(2).ptr : 0;
+    k.velocitySerial = TrackedResourceSerial(p, depthTarget.velocity.Get());
+    k.velocitySrvPtr = (depthTarget.velocity && depthTarget.velocityView) ? depthTarget.velocityView->Cpu(0).ptr : 0;
+    if (content.environment && content.environmentTextures[1] && content.environmentTextures[2])
+    {
+        k.envCubeSerial = TrackedResourceSerial(p, content.environmentTextures[1]->resource.Get());
+        k.envCubeSrvPtr = content.environmentTextures[1]->views ? content.environmentTextures[1]->views->Cpu(1).ptr : 0;
+        k.envCubeMip = content.environmentTextures[1]->mostDetailedMip;
+        k.envBrdfSerial = TrackedResourceSerial(p, content.environmentTextures[2]->resource.Get());
+        k.envBrdfSrvPtr = content.environmentTextures[2]->views ? content.environmentTextures[2]->views->Cpu(1).ptr : 0;
+        k.envBrdfMip = content.environmentTextures[2]->mostDetailedMip;
+    }
+    k.sourceHdrSerial = TrackedResourceSerial(p, sourceHdr);
+    return k;
+}
+
+void WritePassLightsSrv(ID3D12Device& device, const D3D12RayTracingFrame& rtFrame,
+    D3D12_CPU_DESCRIPTOR_HANDLE lightSlotCpu)
+{
+    D3D12_SHADER_RESOURCE_VIEW_DESC lightSrv{};
+    lightSrv.Format = DXGI_FORMAT_UNKNOWN;
+    lightSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    lightSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    lightSrv.Buffer.StructureByteStride = sizeof(rhi::RtPolymorphicLight);
+    if (rtFrame.polymorphicLightCount > 0 && rtFrame.polymorphicLightsUpload.resource)
+    {
+        lightSrv.Buffer.FirstElement = rtFrame.polymorphicLightsUpload.offset / sizeof(rhi::RtPolymorphicLight);
+        lightSrv.Buffer.NumElements = rtFrame.polymorphicLightCount;
+        device.CreateShaderResourceView(rtFrame.polymorphicLightsUpload.resource, &lightSrv, lightSlotCpu);
+    }
+    else
+    {
+        lightSrv.Buffer.NumElements = 1;
+        device.CreateShaderResourceView(nullptr, &lightSrv, lightSlotCpu);
+    }
+}
+
 void WriteCommonSceneSrvs(ID3D12Device& device, const D3D12FrameContent& content,
     const D3D12DepthNormalTarget& depthTarget, ID3D12Resource* sourceHdr,
-    const D3D12RayTracingFrame& rtFrame,
     D3D12_CPU_DESCRIPTOR_HANDLE passCpuBase, UINT increment)
 {
     auto cpuAt = [&](UINT offset) {
@@ -2712,23 +2970,15 @@ void WriteCommonSceneSrvs(ID3D12Device& device, const D3D12FrameContent& content
     else
         srv2d(15, nullptr, DXGI_FORMAT_R16G16_FLOAT);
 
-    // t18: StructuredBuffer<RTPolymorphicLight>
-    D3D12_SHADER_RESOURCE_VIEW_DESC lightSrv{};
-    lightSrv.Format = DXGI_FORMAT_UNKNOWN;
-    lightSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-    lightSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    lightSrv.Buffer.StructureByteStride = sizeof(rhi::RtPolymorphicLight);
-    if (rtFrame.polymorphicLightCount > 0 && rtFrame.polymorphicLightsUpload.resource)
-    {
-        lightSrv.Buffer.FirstElement = rtFrame.polymorphicLightsUpload.offset / sizeof(rhi::RtPolymorphicLight);
-        lightSrv.Buffer.NumElements = rtFrame.polymorphicLightCount;
-        device.CreateShaderResourceView(rtFrame.polymorphicLightsUpload.resource, &lightSrv, cpuAt(16));
-    }
-    else
-    {
-        lightSrv.Buffer.NumElements = 1;
-        device.CreateShaderResourceView(nullptr, &lightSrv, cpuAt(16));
-    }
+    // t18: 默认绑定安全空 StructuredBuffer<RTPolymorphicLight>，绝不在非灯光 Pass 中残留跨帧 Upload 页指针；
+    // 真正读取 rtLights 的 5 个 Pass (5, 12, 13, 16, 18) 在每帧录制时无条件覆写当帧 Upload 切片。
+    D3D12_SHADER_RESOURCE_VIEW_DESC nullLightSrv{};
+    nullLightSrv.Format = DXGI_FORMAT_UNKNOWN;
+    nullLightSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    nullLightSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    nullLightSrv.Buffer.NumElements = 1;
+    nullLightSrv.Buffer.StructureByteStride = sizeof(rhi::RtPolymorphicLight);
+    device.CreateShaderResourceView(nullptr, &nullLightSrv, cpuAt(16));
 }
 
 void ClearPassExtraSlots(ID3D12Device& device, D3D12_CPU_DESCRIPTOR_HANDLE passCpuBase, UINT increment, bool includeUavs)
@@ -3536,12 +3786,68 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
 
     ID3D12DescriptorHeap* heaps[]{slot.descriptors.Get()};
 
-    // 1. 阶段 3 几何预处理：16B 压缩顶点一次解压 + 80B 骨骼蒙皮逐帧变换 -> 标准 48B Vertex。
+    // 1. 先行增量更新 512 槽网格 VB / IB / Albedo / MetallicRoughness 表，确保进入 GPU 录制前清除任何已卸载/缩放退役资源的旧 SRV。
+    {
+        const UINT currMeshCount = static_cast<UINT>(slot.uniqueMeshes.size());
+        const UINT writeMeshCount = (std::min)(MaxUniqueRtMeshes, (std::max)(currMeshCount, slot.prevUniqueMeshCount));
+        D3D12_SHADER_RESOURCE_VIEW_DESC nullTex{};
+        nullTex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        nullTex.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        nullTex.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        nullTex.Texture2D.MipLevels = 1;
+
+        for (UINT i = 0; i < writeMeshCount; ++i)
+        {
+            D3D12_SHADER_RESOURCE_VIEW_DESC vbSrv{};
+            vbSrv.Format = DXGI_FORMAT_R32_TYPELESS;
+            vbSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            vbSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            vbSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+
+            D3D12_SHADER_RESOURCE_VIEW_DESC ibSrv{};
+            ibSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            ibSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+
+            if (i < currMeshCount)
+            {
+                const auto& m = slot.uniqueMeshes[i];
+                vbSrv.Buffer.FirstElement = m.vbFirstWord;
+                vbSrv.Buffer.NumElements = (std::max)(1u, m.vbWords);
+                device->CreateShaderResourceView(m.vb, &vbSrv, cpuSlot(i));
+
+                ibSrv.Format = m.indexFormat;
+                ibSrv.Buffer.FirstElement = m.ibFirstIndex;
+                ibSrv.Buffer.NumElements = (std::max)(1u, m.indexCount);
+                device->CreateShaderResourceView(m.ib, &ibSrv, cpuSlot(MaxUniqueRtMeshes + i));
+
+                if (m.albedoSrv.ptr != 0)
+                    device->CopyDescriptorsSimple(1, cpuSlot(MaxUniqueRtMeshes * 2 + i), m.albedoSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                else
+                    device->CreateShaderResourceView(nullptr, &nullTex, cpuSlot(MaxUniqueRtMeshes * 2 + i));
+
+                if (m.mrSrv.ptr != 0)
+                    device->CopyDescriptorsSimple(1, cpuSlot(MaxUniqueRtMeshes * 3 + i), m.mrSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                else
+                    device->CreateShaderResourceView(nullptr, &nullTex, cpuSlot(MaxUniqueRtMeshes * 3 + i));
+            }
+            else
+            {
+                vbSrv.Buffer.NumElements = 1;
+                device->CreateShaderResourceView(nullptr, &vbSrv, cpuSlot(i));
+                ibSrv.Format = DXGI_FORMAT_R32_UINT;
+                ibSrv.Buffer.NumElements = 1;
+                device->CreateShaderResourceView(nullptr, &ibSrv, cpuSlot(MaxUniqueRtMeshes + i));
+                device->CreateShaderResourceView(nullptr, &nullTex, cpuSlot(MaxUniqueRtMeshes * 2 + i));
+                device->CreateShaderResourceView(nullptr, &nullTex, cpuSlot(MaxUniqueRtMeshes * 3 + i));
+            }
+        }
+        slot.prevUniqueMeshCount = currMeshCount;
+    }
+
+    // 2. 阶段 3 几何预处理：16B 压缩顶点一次解压 + 80B 骨骼蒙皮逐帧变换 -> 标准 48B Vertex（复用预初始化空表 Pass 19，不绑定 space1..4 避免 dstVb SRV/UAV 冲突）。
     if (!slot.pendingGeomPrePasses.empty())
     {
-        const UINT base0 = passBase(0);
-        WriteCommonSceneSrvs(*device.Get(), content, depthTarget, nullptr, rtFrame, cpuSlot(base0), inc);
-        ClearPassExtraSlots(*device.Get(), cpuSlot(base0), inc, true);
+        const UINT baseGeom = passBase(19);
 
         for (std::size_t g = 0; g < slot.pendingGeomPrePasses.size(); ++g)
         {
@@ -3588,12 +3894,10 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
 
         commands.SetDescriptorHeaps(1, heaps);
         commands.SetComputeRootSignature(sys.computeRoot.Get());
-        commands.SetComputeRootShaderResourceView(0, slot.tlas->GetGPUVirtualAddress());
         commands.SetComputeRootShaderResourceView(1, rtFrame.surfaceInstancesUpload.Gpu());
         commands.SetComputeRootConstantBufferView(2, rtFrame.constants.Gpu());
-        commands.SetComputeRootDescriptorTable(4, gpuSlot(base0));
-        commands.SetComputeRootDescriptorTable(5, gpuSlot(base0 + PassSrvCount));
-        commands.SetComputeRootDescriptorTable(6, gpuSlot(0));
+        commands.SetComputeRootDescriptorTable(4, gpuSlot(baseGeom));
+        commands.SetComputeRootDescriptorTable(5, gpuSlot(baseGeom + PassSrvCount));
 
         for (std::size_t g = 0; g < slot.pendingGeomPrePasses.size(); ++g)
         {
@@ -3615,7 +3919,7 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
         }
     }
 
-    // 2. 批量合并全部 512 槽网格缓冲与贴图状态屏障，大幅降低多网格场景 D3D12 驱动录制开销。
+    // 3. 批量合并全部 512 槽网格缓冲与贴图状态屏障，大幅降低多网格场景 D3D12 驱动录制开销。
     {
         D3D12BarrierBatchScope meshBatch(states, commands);
         for (const auto& m : slot.uniqueMeshes)
@@ -3646,7 +3950,7 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
         }
     }
 
-    // 3. 并行构建静态/压缩 BLAS 与原地更新动态蒙皮 BLAS，随后单次屏障衔接 TLAS 构建。
+    // 4. 并行构建静态/压缩 BLAS 与原地更新动态蒙皮 BLAS，随后单次屏障衔接 TLAS 构建。
     if (!slot.pendingBlasBuilds.empty())
     {
         for (const auto& build : slot.pendingBlasBuilds)
@@ -3685,7 +3989,7 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
             if (build.builtFlag) *build.builtFlag = true;
     };
 
-    // 4. 构建当前帧 TLAS。
+    // 5. 构建当前帧 TLAS。
     if (!use(*slot.tlas.Get(), D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE, "RT.TlasBuild"))
         return false;
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC tlasDesc{};
@@ -3702,62 +4006,6 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
     {
         return false;
     }
-
-    // 5. 增量更新 512 槽网格 VB / IB / Albedo / MetallicRoughness 表（其余未触碰槽已预初始化为安全空 SRV）。
-    const UINT currMeshCount = static_cast<UINT>(slot.uniqueMeshes.size());
-    const UINT writeMeshCount = (std::min)(MaxUniqueRtMeshes, (std::max)(currMeshCount, slot.prevUniqueMeshCount));
-    D3D12_SHADER_RESOURCE_VIEW_DESC nullTex{};
-    nullTex.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    nullTex.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-    nullTex.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    nullTex.Texture2D.MipLevels = 1;
-
-    for (UINT i = 0; i < writeMeshCount; ++i)
-    {
-        D3D12_SHADER_RESOURCE_VIEW_DESC vbSrv{};
-        vbSrv.Format = DXGI_FORMAT_R32_TYPELESS;
-        vbSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-        vbSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        vbSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-
-        D3D12_SHADER_RESOURCE_VIEW_DESC ibSrv{};
-        ibSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-        ibSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-
-        if (i < currMeshCount)
-        {
-            const auto& m = slot.uniqueMeshes[i];
-            vbSrv.Buffer.FirstElement = m.vbFirstWord;
-            vbSrv.Buffer.NumElements = (std::max)(1u, m.vbWords);
-            device->CreateShaderResourceView(m.vb, &vbSrv, cpuSlot(i));
-
-            ibSrv.Format = m.indexFormat;
-            ibSrv.Buffer.FirstElement = m.ibFirstIndex;
-            ibSrv.Buffer.NumElements = (std::max)(1u, m.indexCount);
-            device->CreateShaderResourceView(m.ib, &ibSrv, cpuSlot(MaxUniqueRtMeshes + i));
-
-            if (m.albedoSrv.ptr != 0)
-                device->CopyDescriptorsSimple(1, cpuSlot(MaxUniqueRtMeshes * 2 + i), m.albedoSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            else
-                device->CreateShaderResourceView(nullptr, &nullTex, cpuSlot(MaxUniqueRtMeshes * 2 + i));
-
-            if (m.mrSrv.ptr != 0)
-                device->CopyDescriptorsSimple(1, cpuSlot(MaxUniqueRtMeshes * 3 + i), m.mrSrv, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            else
-                device->CreateShaderResourceView(nullptr, &nullTex, cpuSlot(MaxUniqueRtMeshes * 3 + i));
-        }
-        else
-        {
-            vbSrv.Buffer.NumElements = 1;
-            device->CreateShaderResourceView(nullptr, &vbSrv, cpuSlot(i));
-            ibSrv.Format = DXGI_FORMAT_R32_UINT;
-            ibSrv.Buffer.NumElements = 1;
-            device->CreateShaderResourceView(nullptr, &ibSrv, cpuSlot(MaxUniqueRtMeshes + i));
-            device->CreateShaderResourceView(nullptr, &nullTex, cpuSlot(MaxUniqueRtMeshes * 2 + i));
-            device->CreateShaderResourceView(nullptr, &nullTex, cpuSlot(MaxUniqueRtMeshes * 3 + i));
-        }
-    }
-    slot.prevUniqueMeshCount = currMeshCount;
 
     if (!rtFrame.visibilityValid && !rtFrame.restirDiValid)
     {
@@ -3815,58 +4063,67 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
         const UINT visW = targets.visWidth;
         const UINT visH = targets.visHeight;
 
-        for (UINT passIdx = 0; passIdx < 5; ++passIdx)
-        {
-            const UINT base = passBase(passIdx);
-            WriteCommonSceneSrvs(*device.Get(), content, depthTarget, nullptr, rtFrame, cpuSlot(base), inc);
-            ClearPassExtraSlots(*device.Get(), cpuSlot(base), inc, true);
-        }
-
         const UINT visTraceW = targets.visRawWidth;
         const bool checkerboardVis = (visTraceW < visW);
-
-        // Pass 0: CSTraceVisibility
+        ID3D12Resource* aoFallbackTex = (frame.ambientOcclusion && frame.ambientOcclusion->statistics.valid
+            && frame.ambientOcclusion->output && frame.ambientOcclusion->output->visibility)
+            ? frame.ambientOcclusion->output->visibility.Get()
+            : nullptr;
+        if (aoFallbackTex
+            && !use(*aoFallbackTex,
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    "RT.FallbackScreenVis"))
         {
-            const UINT b = passBase(0);
-            if (frame.ambientOcclusion && frame.ambientOcclusion->statistics.valid
-                && frame.ambientOcclusion->output && frame.ambientOcclusion->output->visibility)
+            return false;
+        }
+
+        const VisDescCacheKey desiredVisKey{
+            MakeCommonSceneDescKey(p, content, depthTarget, targets, nullptr),
+            currVis, TrackedResourceSerial(p, aoFallbackTex), TrackedResourceSerial(p, targets.visScratch.Get()), true};
+        if (!(slot.visDescCache == desiredVisKey))
+        {
+            for (UINT passIdx = 0; passIdx < 5; ++passIdx)
             {
-                if (!use(*frame.ambientOcclusion->output->visibility.Get(),
-                         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                         "RT.FallbackScreenVis"))
-                {
-                    return false;
-                }
-                setSrv2d(b + 9, frame.ambientOcclusion->output->visibility.Get(), DXGI_FORMAT_R16G16_FLOAT);
+                const UINT base = passBase(passIdx);
+                WriteCommonSceneSrvs(*device.Get(), content, depthTarget, nullptr, cpuSlot(base), inc);
+                ClearPassExtraSlots(*device.Get(), cpuSlot(base), inc, true);
             }
-            setUav2d(b + PassSrvCount + 0, targets.visRaw.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
-        }
-        // Pass 1: CSTemporalVisibility
-        {
-            const UINT b = passBase(1);
-            setSrv2d(b + 6, targets.visRaw.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
-            setSrv2d(b + 13, targets.visHistory[prevVis].Get(), DXGI_FORMAT_R32_UINT);
-            setSrv2d(b + 14, targets.visMoments[prevVis].Get(), DXGI_FORMAT_R32_UINT);
-            setUav2d(b + PassSrvCount + 5, targets.visHistory[currVis].Get(), DXGI_FORMAT_R32_UINT);
-            setUav2d(b + PassSrvCount + 6, targets.visMoments[currVis].Get(), DXGI_FORMAT_R32_UINT);
-        }
-        // Pass 2..4: CSATrousVisibility
-        if (targets.visScratch)
-        {
-            const UINT b2 = passBase(2);
-            setSrv2d(b2 + 13, targets.visHistory[currVis].Get(), DXGI_FORMAT_R32_UINT);
-            setSrv2d(b2 + 14, targets.visMoments[currVis].Get(), DXGI_FORMAT_R32_UINT);
-            setUav2d(b2 + PassSrvCount + 5, targets.visScratch.Get(), DXGI_FORMAT_R32_UINT);
 
-            const UINT b3 = passBase(3);
-            setSrv2d(b3 + 13, targets.visScratch.Get(), DXGI_FORMAT_R32_UINT);
-            setSrv2d(b3 + 14, targets.visMoments[currVis].Get(), DXGI_FORMAT_R32_UINT);
-            setUav2d(b3 + PassSrvCount + 5, targets.visHistory[prevVis].Get(), DXGI_FORMAT_R32_UINT);
+            // Pass 0: CSTraceVisibility
+            {
+                const UINT b = passBase(0);
+                if (aoFallbackTex)
+                    setSrv2d(b + 9, aoFallbackTex, DXGI_FORMAT_R16G16_FLOAT);
+                setUav2d(b + PassSrvCount + 0, targets.visRaw.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+            }
+            // Pass 1: CSTemporalVisibility
+            {
+                const UINT b = passBase(1);
+                setSrv2d(b + 6, targets.visRaw.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+                setSrv2d(b + 13, targets.visHistory[prevVis].Get(), DXGI_FORMAT_R32_UINT);
+                setSrv2d(b + 14, targets.visMoments[prevVis].Get(), DXGI_FORMAT_R32_UINT);
+                setUav2d(b + PassSrvCount + 5, targets.visHistory[currVis].Get(), DXGI_FORMAT_R32_UINT);
+                setUav2d(b + PassSrvCount + 6, targets.visMoments[currVis].Get(), DXGI_FORMAT_R32_UINT);
+            }
+            // Pass 2..4: CSATrousVisibility
+            if (targets.visScratch)
+            {
+                const UINT b2 = passBase(2);
+                setSrv2d(b2 + 13, targets.visHistory[currVis].Get(), DXGI_FORMAT_R32_UINT);
+                setSrv2d(b2 + 14, targets.visMoments[currVis].Get(), DXGI_FORMAT_R32_UINT);
+                setUav2d(b2 + PassSrvCount + 5, targets.visScratch.Get(), DXGI_FORMAT_R32_UINT);
 
-            const UINT b4 = passBase(4);
-            setSrv2d(b4 + 13, targets.visHistory[prevVis].Get(), DXGI_FORMAT_R32_UINT);
-            setSrv2d(b4 + 14, targets.visMoments[currVis].Get(), DXGI_FORMAT_R32_UINT);
-            setUav2d(b4 + PassSrvCount + 3, targets.visibility.Get(), DXGI_FORMAT_R8G8_UNORM);
+                const UINT b3 = passBase(3);
+                setSrv2d(b3 + 13, targets.visScratch.Get(), DXGI_FORMAT_R32_UINT);
+                setSrv2d(b3 + 14, targets.visMoments[currVis].Get(), DXGI_FORMAT_R32_UINT);
+                setUav2d(b3 + PassSrvCount + 5, targets.visHistory[prevVis].Get(), DXGI_FORMAT_R32_UINT);
+
+                const UINT b4 = passBase(4);
+                setSrv2d(b4 + 13, targets.visHistory[prevVis].Get(), DXGI_FORMAT_R32_UINT);
+                setSrv2d(b4 + 14, targets.visMoments[currVis].Get(), DXGI_FORMAT_R32_UINT);
+                setUav2d(b4 + PassSrvCount + 3, targets.visibility.Get(), DXGI_FORMAT_R8G8_UNORM);
+            }
+            slot.visDescCache = desiredVisKey;
         }
 
         bindComputeRoot();
@@ -3947,6 +4204,7 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
                 usedNeuralVis = RecordD3D12RayTracingNeuralVisibility(p, *sys.neural, frame, targets, states, currVis, text);
                 if (!usedNeuralVis) bindComputeRoot();
             }
+            if (!usedNeuralVis && !targets.visScratch) return false;
             bool visFinalSynced = false;
             if (!usedNeuralVis && targets.visScratch)
             {
@@ -4003,8 +4261,8 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
         }
     }
 
-    // 7. 阶段 4：ReSTIR DI 多局部光硬件直接光面阴影（双缓冲蓄水池 + 半宽瞬态棋盘格 + 零额外最终输出纹理复用）。
-    if (rtFrame.restirDiValid && targets.diReservoir && targets.diHalfDiff && targets.diHalfSpec && depthTarget.material)
+    // 7. 阶段 4：ReSTIR DI 多局部光硬件直接光面阴影（16x16 瓦片光源精确 3D AABB 预剔除 + 双缓冲蓄水池 + 半宽瞬态棋盘格 + 原地历史槽复用）。
+    if (rtFrame.restirDiValid && targets.diReservoir && targets.diHalfDiff && targets.diHalfSpec && targets.diLightTiles && depthTarget.material)
     {
         const UINT prevDi = rtFrame.directOutSlot & 1u;
         const UINT currDi = 1u - prevDi;
@@ -4013,6 +4271,7 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
         const bool rawDiMode = (content.forward->rayTracing.denoiser == rhi::RayTracingDenoiser::Raw);
         const bool diWriteGeom = !visWroteGeom && !rawDiMode;
         const bool useCheckerboard = !rawDiMode && rtFrame.restirDiHistoryValid;
+        const bool useLightTiles = (rtFrame.polymorphicLightCount > 8u);
         const UINT cbStep = useCheckerboard ? 2u : 1u;
         const UINT cbW = (cbStep == 2u) ? ((diW + 1u) / 2u) : diW;
         ID3D12Resource* diRawDiffTex = useCheckerboard ? targets.diHalfDiff.Get() : targets.diDiffHistory[prevDi].Get();
@@ -4020,60 +4279,81 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
         ID3D12Resource* diFinalDiffTex = targets.diDiffHistory[prevDi].Get();
         ID3D12Resource* diFinalSpecTex = targets.diSpecHistory[prevDi].Get();
 
-        for (UINT passIdx = 12; passIdx <= 15; ++passIdx)
+        const DiDescCacheKey desiredDiKey{
+            MakeCommonSceneDescKey(p, content, depthTarget, targets, nullptr),
+            TrackedResourceSerial(p, targets.diReservoir.Get()),
+            prevDi, prevGeomSlot, currGeomSlot, rawDiMode, diWriteGeom, useCheckerboard, useLightTiles, true};
+        if (!(slot.diDescCache == desiredDiKey))
         {
-            const UINT base = passBase(passIdx);
-            WriteCommonSceneSrvs(*device.Get(), content, depthTarget, nullptr, rtFrame, cpuSlot(base), inc);
-            ClearPassExtraSlots(*device.Get(), cpuSlot(base), inc, true);
-        }
-
-        // Pass 12: CSRestirDiTemporal (RIS + initial visibility + temporal reservoir reuse reading visMoments[prevGeomSlot])
-        {
-            const UINT b = passBase(12);
-            if (!rawDiMode)
-                setSrv2d(b + 13, targets.visMoments[prevGeomSlot].Get(), DXGI_FORMAT_R32_UINT); // t15 rtInputU0
-            setSrv2d(b + 17, targets.diReservoir.Get(), DXGI_FORMAT_R32G32_UINT);
-            setUav2d(b + PassSrvCount + 7, targets.diReservoirTemp.Get(), DXGI_FORMAT_R32G32_UINT);
-        }
-        // Pass 13: CSRestirDiSpatial (Pairwise-MIS spatial reuse -> diHalfDiff/Spec when cbStep==2, else diDiffHistory[prevDi])
-        {
-            const UINT b = passBase(13);
-            setSrv2d(b + 17, targets.diReservoirTemp.Get(), DXGI_FORMAT_R32G32_UINT);
-            setUav2d(b + PassSrvCount + 7, targets.diReservoir.Get(), DXGI_FORMAT_R32G32_UINT);
-            setUav2d(b + PassSrvCount + 0, diRawDiffTex, DXGI_FORMAT_R11G11B10_FLOAT);
-            setUav2d(b + PassSrvCount + 1, diRawSpecTex, DXGI_FORMAT_R11G11B10_FLOAT);
-        }
-        if (!rawDiMode)
-        {
-            // Pass 14: CSRestirDiDenoise (18x10 groupshared checkerboard reconstruction + R11G11B10F temporal accumulation -> currDi)
-            const UINT b14 = passBase(14);
-            setSrv2d(b14 + 6, diRawDiffTex, DXGI_FORMAT_R11G11B10_FLOAT);
-            setSrv2d(b14 + 7, diRawSpecTex, DXGI_FORMAT_R11G11B10_FLOAT);
-            if (useCheckerboard)
+            const UINT diPasses[5]{12u, 13u, 14u, 15u, 18u};
+            for (UINT passIdx : diPasses)
             {
-                setSrv2d(b14 + 8, targets.diDiffHistory[prevDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
-                setSrv2d(b14 + 9, targets.diSpecHistory[prevDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+                const UINT base = passBase(passIdx);
+                WriteCommonSceneSrvs(*device.Get(), content, depthTarget, nullptr, cpuSlot(base), inc);
+                ClearPassExtraSlots(*device.Get(), cpuSlot(base), inc, true);
             }
-            setSrv2d(b14 + 13, targets.visMoments[prevGeomSlot].Get(), DXGI_FORMAT_R32_UINT);
-            if (!diWriteGeom)
-                setSrv2d(b14 + 14, targets.visMoments[currGeomSlot].Get(), DXGI_FORMAT_R32_UINT);
-            setUav2d(b14 + PassSrvCount + 0, targets.diDiffHistory[currDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
-            setUav2d(b14 + PassSrvCount + 1, targets.diSpecHistory[currDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
-            setUav2d(b14 + PassSrvCount + 2, targets.visRaw.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
-            if (diWriteGeom)
-                setUav2d(b14 + PassSrvCount + 5, targets.visMoments[currGeomSlot].Get(), DXGI_FORMAT_R32_UINT);
 
-            // Pass 15: CSRestirDiSpatialFilter (5-tap temporal-alternating spatial filter -> prevDi, preserving untouched currDi history!)
-            const UINT b15 = passBase(15);
-            setSrv2d(b15 + 6, targets.diDiffHistory[currDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
-            setSrv2d(b15 + 7, targets.diSpecHistory[currDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
-            setSrv2d(b15 + 8, targets.visRaw.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
-            setSrv2d(b15 + 13, targets.visMoments[currGeomSlot].Get(), DXGI_FORMAT_R32_UINT);
-            setUav2d(b15 + PassSrvCount + 0, diFinalDiffTex, DXGI_FORMAT_R11G11B10_FLOAT);
-            setUav2d(b15 + PassSrvCount + 1, diFinalSpecTex, DXGI_FORMAT_R11G11B10_FLOAT);
+            // Pass 18: CSBuildLightTiles (仅在 polyCount > 8 时构建 16x16 瓦片光源表 -> diLightTiles u5)
+            if (useLightTiles)
+            {
+                const UINT b18 = passBase(18);
+                setUav2d(b18 + PassSrvCount + 5, targets.diLightTiles.Get(), DXGI_FORMAT_R32_UINT);
+            }
+            // Pass 12: CSRestirDiTemporal (polyCount > 8 时读取瓦片光源表 t16，<=8 灯直接分层抽样省去瓦片裁剪 Pass)
+            {
+                const UINT b = passBase(12);
+                if (!rawDiMode)
+                    setSrv2d(b + 13, targets.visMoments[prevGeomSlot].Get(), DXGI_FORMAT_R32_UINT); // t15 rtInputU0
+                if (useLightTiles)
+                    setSrv2d(b + 14, targets.diLightTiles.Get(), DXGI_FORMAT_R32_UINT);             // t16 rtInputU1
+                setSrv2d(b + 17, targets.diReservoir.Get(), DXGI_FORMAT_R32G32_UINT);
+                setUav2d(b + PassSrvCount + 7, targets.diReservoirTemp.Get(), DXGI_FORMAT_R32G32_UINT);
+            }
+            // Pass 13: CSRestirDiSpatial (Pairwise-MIS spatial reuse -> diHalfDiff/Spec when cbStep==2, else diDiffHistory[prevDi])
+            {
+                const UINT b = passBase(13);
+                setSrv2d(b + 17, targets.diReservoirTemp.Get(), DXGI_FORMAT_R32G32_UINT);
+                setUav2d(b + PassSrvCount + 7, targets.diReservoir.Get(), DXGI_FORMAT_R32G32_UINT);
+                setUav2d(b + PassSrvCount + 0, diRawDiffTex, DXGI_FORMAT_R11G11B10_FLOAT);
+                setUav2d(b + PassSrvCount + 1, diRawSpecTex, DXGI_FORMAT_R11G11B10_FLOAT);
+            }
+            if (!rawDiMode)
+            {
+                // Pass 14: CSRestirDiDenoise (18x10 groupshared checkerboard reconstruction + R11G11B10F temporal accumulation -> currDi)
+                const UINT b14 = passBase(14);
+                setSrv2d(b14 + 6, diRawDiffTex, DXGI_FORMAT_R11G11B10_FLOAT);
+                setSrv2d(b14 + 7, diRawSpecTex, DXGI_FORMAT_R11G11B10_FLOAT);
+                if (useCheckerboard)
+                {
+                    setSrv2d(b14 + 8, targets.diDiffHistory[prevDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+                    setSrv2d(b14 + 9, targets.diSpecHistory[prevDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+                }
+                setSrv2d(b14 + 13, targets.visMoments[prevGeomSlot].Get(), DXGI_FORMAT_R32_UINT);
+                if (!diWriteGeom)
+                    setSrv2d(b14 + 14, targets.visMoments[currGeomSlot].Get(), DXGI_FORMAT_R32_UINT);
+                setUav2d(b14 + PassSrvCount + 0, targets.diDiffHistory[currDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+                setUav2d(b14 + PassSrvCount + 1, targets.diSpecHistory[currDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+                setUav2d(b14 + PassSrvCount + 2, targets.visRaw.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+                if (diWriteGeom)
+                    setUav2d(b14 + PassSrvCount + 5, targets.visMoments[currGeomSlot].Get(), DXGI_FORMAT_R32_UINT);
+
+                // Pass 15: CSRestirDiSpatialFilter (5-tap temporal-alternating spatial filter -> prevDi, preserving untouched currDi history!)
+                const UINT b15 = passBase(15);
+                setSrv2d(b15 + 6, targets.diDiffHistory[currDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+                setSrv2d(b15 + 7, targets.diSpecHistory[currDi].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+                setSrv2d(b15 + 8, targets.visRaw.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+                setSrv2d(b15 + 13, targets.visMoments[currGeomSlot].Get(), DXGI_FORMAT_R32_UINT);
+                setUav2d(b15 + PassSrvCount + 0, diFinalDiffTex, DXGI_FORMAT_R11G11B10_FLOAT);
+                setUav2d(b15 + PassSrvCount + 1, diFinalSpecTex, DXGI_FORMAT_R11G11B10_FLOAT);
+            }
+            slot.diDescCache = desiredDiKey;
         }
+        if (useLightTiles)
+            WritePassLightsSrv(*device.Get(), rtFrame, cpuSlot(passBase(18) + 16));
+        WritePassLightsSrv(*device.Get(), rtFrame, cpuSlot(passBase(12) + 16));
+        WritePassLightsSrv(*device.Get(), rtFrame, cpuSlot(passBase(13) + 16));
 
-        // 确保几何缓冲处于 NON_PIXEL_SHADER_RESOURCE（神经可见性若刚运行可能切换了描述符堆与根签名）。
+        // 确保几何缓冲处于 NON_PIXEL_SHADER_RESOURCE；polyCount > 8 时先在空闲 transientHalfSlotB 构建 16x16 瓦片光源列表。
         {
             D3D12BarrierBatchScope diPreBatch(states, commands);
             if (!use(*depthTarget.depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiDepth")
@@ -4081,7 +4361,8 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
                 || !use(*depthTarget.material.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiMaterial")
                 || (!rawDiMode && !use(*targets.visMoments[prevGeomSlot].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiPrevGeomRead"))
                 || !use(*targets.diReservoir.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiResPrevRead")
-                || !use(*targets.diReservoirTemp.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.DiResTempWrite"))
+                || !use(*targets.diReservoirTemp.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.DiResTempWrite")
+                || (useLightTiles && !use(*targets.diLightTiles.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.DiTilesWrite")))
             {
                 return false;
             }
@@ -4095,12 +4376,22 @@ bool RecordD3D12RayTracingPreOpaque(D3D12Presentation& p, D3D12FrameContext& fra
             commands.SetComputeRootDescriptorTable(4, gpuSlot(base));
             commands.SetComputeRootDescriptorTable(5, gpuSlot(base + PassSrvCount));
             commands.SetPipelineState(sys.computePipelines[stage].Get());
-            const UINT tileX = (stage == StageRestirDiDenoise) ? 16u : 8u;
-            commands.Dispatch((dispW + tileX - 1u) / tileX, (diH + 7u) / 8u, 1);
+            const UINT tileX = (stage == StageBuildLightTiles || stage == StageRestirDiDenoise) ? 16u : 8u;
+            const UINT tileY = (stage == StageBuildLightTiles) ? 16u : 8u;
+            commands.Dispatch((dispW + tileX - 1u) / tileX, (diH + tileY - 1u) / tileY, 1);
         };
 
         if (slot.timestampHeap) commands.EndQuery(slot.timestampHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 7);
-        dispatchDiPass(StageRestirDiTemporal, 12, cbStep, cbW, 0);
+        if (useLightTiles)
+        {
+            dispatchDiPass(StageBuildLightTiles, 18, 1u, diW, 0u);
+            if (!uavBarrier(*targets.diLightTiles.Get(), "RT.DiTilesSync")
+                || !use(*targets.diLightTiles.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.DiTilesRead"))
+            {
+                return false;
+            }
+        }
+        dispatchDiPass(StageRestirDiTemporal, 12, cbStep, cbW, useLightTiles ? 1u : 0u);
         {
             D3D12BarrierBatchScope b12To13(states, commands);
             if (!uavBarrier(*targets.diReservoirTemp.Get(), "RT.DiResTempSync")
@@ -4346,85 +4637,95 @@ bool RecordD3D12RayTracingPostOpaque(D3D12Presentation& p, D3D12FrameContext& fr
     ID3D12Resource* activeSpecRaw = targets.specReused.Get();
     ID3D12Resource* activeGiRaw   = targets.giReused.Get();
 
-    for (UINT passIdx = 5; passIdx < 12; ++passIdx)
+    const IndDescCacheKey desiredIndKey{
+        MakeCommonSceneDescKey(p, content, depthTarget, targets, targets.sourceHdr.Get()),
+        currInd, runRestirGi, runRestirSpec, rawOnlyMode,
+        TrackedResourceSerial(p, targets.specPing[1].Get()),
+        TrackedResourceSerial(p, targets.giPing[1].Get()), true};
+    if (!(slot.indDescCache == desiredIndKey))
     {
-        const UINT base = passBase(passIdx);
-        WriteCommonSceneSrvs(*device.Get(), content, depthTarget, targets.sourceHdr.Get(), rtFrame, cpuSlot(base), inc);
-        ClearPassExtraSlots(*device.Get(), cpuSlot(base), inc, true);
-    }
+        for (UINT passIdx = 5; passIdx < 12; ++passIdx)
+        {
+            const UINT base = passBase(passIdx);
+            WriteCommonSceneSrvs(*device.Get(), content, depthTarget, targets.sourceHdr.Get(), cpuSlot(base), inc);
+            ClearPassExtraSlots(*device.Get(), cpuSlot(base), inc, true);
+        }
 
-    // Pass 10: CSClearRadianceCache
-    {
-        const UINT b = passBase(10);
-        setRawUav(b + PassSrvCount + 4, targets.radianceCache.Get(), RadianceCacheCells * 4u);
-    }
-    // Pass 5: CSTraceIndirect（临时借用空闲的 specHistory[currInd]/giHistory[currInd] 与 32-bit hitNormalRaw，彻底省去独立 specRaw/giRaw！）
-    {
-        const UINT b = passBase(5);
-        setUav2d(b + PassSrvCount + 0, traceSpecOut);
-        setUav2d(b + PassSrvCount + 1, traceGiOut, DXGI_FORMAT_R11G11B10_FLOAT);
-        setUav2d(b + PassSrvCount + 2, targets.hitNormalRaw.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
-        setUav2d(b + PassSrvCount + 3, targets.hitDistRaw.Get(), DXGI_FORMAT_R16G16_FLOAT);
-        setRawUav(b + PassSrvCount + 4, targets.radianceCache.Get(), RadianceCacheCells * 4u);
-    }
-    // Pass 11: CSReuseIndirectGI（融合单帧无偏 Pairwise-MIS GI + 自归一化 Pairwise-MIS GGX 镜面空间复用）
-    if (runSpatialReuse)
-    {
-        const UINT b = passBase(11);
-        setSrv2d(b + 6, traceSpecOut);
-        setSrv2d(b + 7, traceGiOut, DXGI_FORMAT_R11G11B10_FLOAT);
-        setSrv2d(b + 8, targets.hitNormalRaw.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
-        setSrv2d(b + 10, targets.hitDistRaw.Get(), DXGI_FORMAT_R16G16_FLOAT);
-        if (runRestirGi) setUav2d(b + PassSrvCount + 0, targets.giReused.Get(), DXGI_FORMAT_R11G11B10_FLOAT);
-        if (runRestirSpec) setUav2d(b + PassSrvCount + 1, targets.specReused.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
-    }
-    // Pass 6: CSTemporalIndirect
-    {
-        const UINT b = passBase(6);
-        setSrv2d(b + 6, activeSpecRaw);
-        setSrv2d(b + 7, activeGiRaw, DXGI_FORMAT_R11G11B10_FLOAT);
-        setSrv2d(b + 8, targets.specHistory[prevInd].Get());
-        setSrv2d(b + 9, targets.giHistory[prevInd].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
-        setSrv2d(b + 10, targets.hitDistRaw.Get(), DXGI_FORMAT_R16G16_FLOAT);
-        setSrv2d(b + 11, targets.hitDistHistory[prevInd].Get(), DXGI_FORMAT_R16G16_FLOAT);
-        setSrv2d(b + 12, targets.indirectMoments[prevInd].Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
-        setUav2d(b + PassSrvCount + 0, targets.specHistory[currInd].Get());
-        setUav2d(b + PassSrvCount + 1, targets.giHistory[currInd].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
-        setUav2d(b + PassSrvCount + 2, targets.indirectMoments[currInd].Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
-        setUav2d(b + PassSrvCount + 3, targets.hitDistHistory[currInd].Get(), DXGI_FORMAT_R16G16_FLOAT);
-    }
-    // Pass 7..9: CSATrousIndirect (steps 1, 2, 4；仅在 SVGF 缓冲分配时写入)
-    if (targets.specPing[1] && targets.giPing[1])
-    {
-        const UINT b7 = passBase(7);
-        setSrv2d(b7 + 6, targets.specHistory[currInd].Get());
-        setSrv2d(b7 + 7, targets.giHistory[currInd].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
-        setSrv2d(b7 + 8, targets.indirectMoments[currInd].Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
-        setUav2d(b7 + PassSrvCount + 0, targets.specPing[0].Get());
-        setUav2d(b7 + PassSrvCount + 1, targets.giPing[0].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+        // Pass 10: CSClearRadianceCache
+        {
+            const UINT b = passBase(10);
+            setRawUav(b + PassSrvCount + 4, targets.radianceCache.Get(), RadianceCacheCells * 4u);
+        }
+        // Pass 5: CSTraceIndirect（临时借用空闲的 specHistory[currInd]/giHistory[currInd] 与 32-bit hitNormalRaw，彻底省去独立 specRaw/giRaw！）
+        {
+            const UINT b = passBase(5);
+            setUav2d(b + PassSrvCount + 0, traceSpecOut);
+            setUav2d(b + PassSrvCount + 1, traceGiOut, DXGI_FORMAT_R11G11B10_FLOAT);
+            setUav2d(b + PassSrvCount + 2, targets.hitNormalRaw.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+            setUav2d(b + PassSrvCount + 3, targets.hitDistRaw.Get(), DXGI_FORMAT_R16G16_FLOAT);
+            setRawUav(b + PassSrvCount + 4, targets.radianceCache.Get(), RadianceCacheCells * 4u);
+        }
+        // Pass 11: CSReuseIndirectGI（融合单帧无偏 Pairwise-MIS GI + 自归一化 Pairwise-MIS GGX 镜面空间复用）
+        if (runSpatialReuse)
+        {
+            const UINT b = passBase(11);
+            setSrv2d(b + 6, traceSpecOut);
+            setSrv2d(b + 7, traceGiOut, DXGI_FORMAT_R11G11B10_FLOAT);
+            setSrv2d(b + 8, targets.hitNormalRaw.Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+            setSrv2d(b + 10, targets.hitDistRaw.Get(), DXGI_FORMAT_R16G16_FLOAT);
+            if (runRestirGi) setUav2d(b + PassSrvCount + 0, targets.giReused.Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+            if (runRestirSpec) setUav2d(b + PassSrvCount + 1, targets.specReused.Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        }
+        // Pass 6: CSTemporalIndirect
+        {
+            const UINT b = passBase(6);
+            setSrv2d(b + 6, activeSpecRaw);
+            setSrv2d(b + 7, activeGiRaw, DXGI_FORMAT_R11G11B10_FLOAT);
+            setSrv2d(b + 8, targets.specHistory[prevInd].Get());
+            setSrv2d(b + 9, targets.giHistory[prevInd].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+            setSrv2d(b + 10, targets.hitDistRaw.Get(), DXGI_FORMAT_R16G16_FLOAT);
+            setSrv2d(b + 11, targets.hitDistHistory[prevInd].Get(), DXGI_FORMAT_R16G16_FLOAT);
+            setSrv2d(b + 12, targets.indirectMoments[prevInd].Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+            setUav2d(b + PassSrvCount + 0, targets.specHistory[currInd].Get());
+            setUav2d(b + PassSrvCount + 1, targets.giHistory[currInd].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+            setUav2d(b + PassSrvCount + 2, targets.indirectMoments[currInd].Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+            setUav2d(b + PassSrvCount + 3, targets.hitDistHistory[currInd].Get(), DXGI_FORMAT_R16G16_FLOAT);
+        }
+        // Pass 7..9: CSATrousIndirect (steps 1, 2, 4；仅在 SVGF 缓冲分配时写入)
+        if (targets.specPing[1] && targets.giPing[1])
+        {
+            const UINT b7 = passBase(7);
+            setSrv2d(b7 + 6, targets.specHistory[currInd].Get());
+            setSrv2d(b7 + 7, targets.giHistory[currInd].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+            setSrv2d(b7 + 8, targets.indirectMoments[currInd].Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+            setUav2d(b7 + PassSrvCount + 0, targets.specPing[0].Get());
+            setUav2d(b7 + PassSrvCount + 1, targets.giPing[0].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
 
-        const UINT b8 = passBase(8);
-        setSrv2d(b8 + 6, targets.specPing[0].Get());
-        setSrv2d(b8 + 7, targets.giPing[0].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
-        setSrv2d(b8 + 8, targets.indirectMoments[currInd].Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
-        setUav2d(b8 + PassSrvCount + 0, targets.specPing[1].Get());
-        setUav2d(b8 + PassSrvCount + 1, targets.giPing[1].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+            const UINT b8 = passBase(8);
+            setSrv2d(b8 + 6, targets.specPing[0].Get());
+            setSrv2d(b8 + 7, targets.giPing[0].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+            setSrv2d(b8 + 8, targets.indirectMoments[currInd].Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+            setUav2d(b8 + PassSrvCount + 0, targets.specPing[1].Get());
+            setUav2d(b8 + PassSrvCount + 1, targets.giPing[1].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
 
-        const UINT b9 = passBase(9);
-        setSrv2d(b9 + 6, targets.specPing[1].Get());
-        setSrv2d(b9 + 7, targets.giPing[1].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
-        setSrv2d(b9 + 8, targets.indirectMoments[currInd].Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
-        setUav2d(b9 + PassSrvCount + 0, targets.specPing[0].Get());
-        setUav2d(b9 + PassSrvCount + 1, targets.giPing[0].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+            const UINT b9 = passBase(9);
+            setSrv2d(b9 + 6, targets.specPing[1].Get());
+            setSrv2d(b9 + 7, targets.giPing[1].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+            setSrv2d(b9 + 8, targets.indirectMoments[currInd].Get(), DXGI_FORMAT_R8G8B8A8_UNORM);
+            setUav2d(b9 + PassSrvCount + 0, targets.specPing[0].Get());
+            setUav2d(b9 + PassSrvCount + 1, targets.giPing[0].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+        }
+        // Composite SRV table
+        {
+            WriteCommonSceneSrvs(*device.Get(), content, depthTarget, targets.sourceHdr.Get(),
+                                 cpuSlot(CompositeSrvBase), inc);
+            ClearPassExtraSlots(*device.Get(), cpuSlot(CompositeSrvBase), inc, false);
+            setSrv2d(CompositeSrvBase + 6, rawOnlyMode ? activeSpecRaw : targets.specPing[0].Get());
+            setSrv2d(CompositeSrvBase + 7, rawOnlyMode ? activeGiRaw : targets.giPing[0].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
+        }
+        slot.indDescCache = desiredIndKey;
     }
-    // Composite SRV table
-    {
-        WriteCommonSceneSrvs(*device.Get(), content, depthTarget, targets.sourceHdr.Get(), rtFrame,
-                             cpuSlot(CompositeSrvBase), inc);
-        ClearPassExtraSlots(*device.Get(), cpuSlot(CompositeSrvBase), inc, false);
-        setSrv2d(CompositeSrvBase + 6, rawOnlyMode ? activeSpecRaw : targets.specPing[0].Get());
-        setSrv2d(CompositeSrvBase + 7, rawOnlyMode ? activeGiRaw : targets.giPing[0].Get(), DXGI_FORMAT_R11G11B10_FLOAT);
-    }
+    WritePassLightsSrv(*device.Get(), rtFrame, cpuSlot(passBase(5) + 16));
 
     ID3D12DescriptorHeap* heaps[]{slot.descriptors.Get()};
     commands.SetDescriptorHeaps(1, heaps);
@@ -4555,7 +4856,11 @@ bool RecordD3D12RayTracingPostOpaque(D3D12Presentation& p, D3D12FrameContext& fr
         }
 
         bool usedNeural = false;
-        if (rtFrame.statistics.neuralActive && sys.neural && targets.neural)
+        if (rtFrame.statistics.neuralActive && sys.neural && targets.neural
+#if defined(FLARE_ENABLE_RT_DATASET_CAPTURE)
+            && (!gDatasetCapture || !gDatasetCapture->captureIndirect)
+#endif
+            )
         {
             usedNeural = RecordD3D12RayTracingNeural(p, *sys.neural, frame, targets, states, currInd, text);
             if (!usedNeural)
@@ -4571,6 +4876,8 @@ bool RecordD3D12RayTracingPostOpaque(D3D12Presentation& p, D3D12FrameContext& fr
                 commands.SetComputeRootDescriptorTable(7, gpuSlot(GeomTableBase));
             }
         }
+        if (!usedNeural && (!targets.specPing[1] || !targets.giPing[1]))
+            return false;
         if (!usedNeural && targets.specPing[1] && targets.giPing[1])
         {
             const UINT steps[3]{1u, 2u, 4u};
@@ -4739,17 +5046,24 @@ bool RecordD3D12RayTracingPreTransparent(D3D12Presentation& p, D3D12FrameContext
     p.depthNormalBuilder->RecordTransparent(frame, content, commands,
         targets.transRtv->Cpu(0), targets.transDsv->Cpu(0), width, height);
 
-    // 2. 更新 sourceHdr 为合成完不透明 RT 后的最新不透明 HDR 画面，并对最前层透明像素追踪 DXR 反射。
-    if (!use(rasterColor, D3D12_RESOURCE_STATE_COPY_SOURCE, "RT.TransCopySourceHDR")
-        || !use(*targets.sourceHdr.Get(), D3D12_RESOURCE_STATE_COPY_DEST, "RT.TransCopySourceHDR"))
+    // 2. 优先直接复用 ShadingExtensions 已拷好的 backdrop->colorCopy，彻底省去透明前第二次全屏 HDR CopyResource！
+    ID3D12Resource* transHdrSource = (frame.shading && frame.shading->backdrop && frame.shading->backdrop->colorCopy)
+        ? frame.shading->backdrop->colorCopy.Get()
+        : nullptr;
+    if (!transHdrSource)
     {
-        return false;
+        if (!use(rasterColor, D3D12_RESOURCE_STATE_COPY_SOURCE, "RT.TransCopySourceHDR")
+            || !use(*targets.sourceHdr.Get(), D3D12_RESOURCE_STATE_COPY_DEST, "RT.TransCopySourceHDR"))
+        {
+            return false;
+        }
+        commands.CopyResource(targets.sourceHdr.Get(), &rasterColor);
+        transHdrSource = targets.sourceHdr.Get();
     }
-    commands.CopyResource(targets.sourceHdr.Get(), &rasterColor);
 
     {
         D3D12BarrierBatchScope transBatch(states, commands);
-        if (!use(*targets.sourceHdr.Get(),
+        if (!use(*transHdrSource,
                  D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                  "RT.TransSourceHdrRead")
             || !use(*depthTarget.depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.TransOpaqueDepth")
@@ -4758,7 +5072,7 @@ bool RecordD3D12RayTracingPreTransparent(D3D12Presentation& p, D3D12FrameContext
                 && !use(*depthTarget.material.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.TransOpaqueMat"))
             || !use(*targets.transDepth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.TransDepthRead")
             || !use(*targets.transNormal.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.TransNormalRead")
-            || !use(*targets.transparentReflection.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.TransReflWrite")
+            || !use(*targets.specPing[0].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.TransRawWrite")
             || !use(*targets.radianceCache.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.TransRadCache")
             || !use(*rtFrame.surfaceInstancesUpload.resource, D3D12_RESOURCE_STATE_GENERIC_READ, "RT.TransSurface")
             || !use(*rtFrame.constants.resource, D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, "RT.TransConstants")
@@ -4814,31 +5128,51 @@ bool RecordD3D12RayTracingPreTransparent(D3D12Presentation& p, D3D12FrameContext
         return h;
     };
     const UINT b16 = MeshTableCount + 16u * PassStride;
-    WriteCommonSceneSrvs(*device.Get(), content, depthTarget, targets.sourceHdr.Get(), rtFrame, cpuSlot(b16), inc);
-    ClearPassExtraSlots(*device.Get(), cpuSlot(b16), inc, true);
+    const UINT b17 = MeshTableCount + 17u * PassStride;
 
-    auto setSrv2d = [&](UINT absSlot, ID3D12Resource* res, DXGI_FORMAT fmt) {
-        D3D12_SHADER_RESOURCE_VIEW_DESC d{};
-        d.Format = fmt;
-        d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        d.Texture2D.MipLevels = 1;
-        device->CreateShaderResourceView(res, &d, cpuSlot(absSlot));
-    };
-    setSrv2d(b16 + 6, targets.transDepth.Get(), DXGI_FORMAT_R32_FLOAT);             // t8 rtInputA (.x = transDepth)
-    setSrv2d(b16 + 7, targets.transNormal.Get(), DXGI_FORMAT_R10G10B10A2_UNORM);    // t9 rtInputB (octN.xy, rough, valid)
+    const TransDescCacheKey desiredTransKey{
+        MakeCommonSceneDescKey(p, content, depthTarget, targets, transHdrSource),
+        TrackedResourceSerial(p, targets.transDepth.Get()),
+        TrackedResourceSerial(p, targets.transNormal.Get()),
+        TrackedResourceSerial(p, targets.transparentReflection.Get()), true};
+    if (!(slot.transDescCache == desiredTransKey))
+    {
+        WriteCommonSceneSrvs(*device.Get(), content, depthTarget, transHdrSource, cpuSlot(b16), inc);
+        ClearPassExtraSlots(*device.Get(), cpuSlot(b16), inc, true);
+        WriteCommonSceneSrvs(*device.Get(), content, depthTarget, transHdrSource, cpuSlot(b17), inc);
+        ClearPassExtraSlots(*device.Get(), cpuSlot(b17), inc, true);
 
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-    uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    device->CreateUnorderedAccessView(targets.transparentReflection.Get(), nullptr, &uav, cpuSlot(b16 + PassSrvCount + 0));
+        auto setSrv2d = [&](UINT absSlot, ID3D12Resource* res, DXGI_FORMAT fmt) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC d{};
+            d.Format = fmt;
+            d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            d.Texture2D.MipLevels = 1;
+            device->CreateShaderResourceView(res, &d, cpuSlot(absSlot));
+        };
+        setSrv2d(b16 + 6, targets.transDepth.Get(), DXGI_FORMAT_R32_FLOAT);          // t8 rtInputA (.x = transDepth)
+        setSrv2d(b16 + 7, targets.transNormal.Get(), DXGI_FORMAT_R10G10B10A2_UNORM); // t9 rtInputB (octN.xy, rough, valid)
 
-    D3D12_UNORDERED_ACCESS_VIEW_DESC cacheUav{};
-    cacheUav.Format = DXGI_FORMAT_R32_TYPELESS;
-    cacheUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-    cacheUav.Buffer.NumElements = static_cast<UINT>(RadianceCacheBytes / 4ull);
-    cacheUav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-    device->CreateUnorderedAccessView(targets.radianceCache.Get(), nullptr, &cacheUav, cpuSlot(b16 + PassSrvCount + 4));
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        uav.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        device->CreateUnorderedAccessView(targets.specPing[0].Get(), nullptr, &uav, cpuSlot(b16 + PassSrvCount + 0));
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC cacheUav{};
+        cacheUav.Format = DXGI_FORMAT_R32_TYPELESS;
+        cacheUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        cacheUav.Buffer.NumElements = static_cast<UINT>(RadianceCacheBytes / 4ull);
+        cacheUav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        device->CreateUnorderedAccessView(targets.radianceCache.Get(), nullptr, &cacheUav, cpuSlot(b16 + PassSrvCount + 4));
+
+        // Pass 17: CSFilterTransparentReflections (读取 specPing[0] + transNormal + transDepth -> 写入半屏 transparentReflection)
+        setSrv2d(b17 + 6, targets.specPing[0].Get(), DXGI_FORMAT_R16G16B16A16_FLOAT);
+        setSrv2d(b17 + 7, targets.transNormal.Get(), DXGI_FORMAT_R10G10B10A2_UNORM);
+        setSrv2d(b17 + 8, targets.transDepth.Get(), DXGI_FORMAT_R32_FLOAT);
+        device->CreateUnorderedAccessView(targets.transparentReflection.Get(), nullptr, &uav, cpuSlot(b17 + PassSrvCount + 0));
+        slot.transDescCache = desiredTransKey;
+    }
+    WritePassLightsSrv(*device.Get(), rtFrame, cpuSlot(b16 + 16));
 
     ID3D12DescriptorHeap* heaps[]{slot.descriptors.Get()};
     commands.SetDescriptorHeaps(1, heaps);
@@ -4859,11 +5193,23 @@ bool RecordD3D12RayTracingPreTransparent(D3D12Presentation& p, D3D12FrameContext
         if (!uavBarrier(*targets.radianceCache.Get(), "RT.TransClearCacheSync")) return false;
         targets.radianceCacheNeedsClear = false;
     }
-    const UINT trW = (std::max)(1u, targets.visWidth);
-    const UINT trH = (std::max)(1u, targets.visHeight);
-    const UINT params[4]{(std::max)(1u, targets.visScale), trW, trH, 0u};
+    const UINT trW = (std::max)(1u, targets.halfWidth);
+    const UINT trH = (std::max)(1u, targets.halfHeight);
+    const UINT trScale = (std::max)({1u, (width + trW - 1u) / trW, (height + trH - 1u) / trH});
+    const UINT params[4]{trScale, trW, trH, 0u};
     commands.SetComputeRoot32BitConstants(3, 4, params, 0);
     commands.SetPipelineState(sys.computePipelines[StageTraceTransparentRefl].Get());
+    commands.Dispatch((trW + 7u) / 8u, (trH + 7u) / 8u, 1);
+
+    if (!uavBarrier(*targets.specPing[0].Get(), "RT.TransRawSync")
+        || !use(*targets.specPing[0].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, "RT.TransRawRead")
+        || !use(*targets.transparentReflection.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "RT.TransFilterWrite"))
+    {
+        return false;
+    }
+    commands.SetComputeRootDescriptorTable(4, gpuSlot(b17));
+    commands.SetComputeRootDescriptorTable(5, gpuSlot(b17 + PassSrvCount));
+    commands.SetPipelineState(sys.computePipelines[StageFilterTransparentRefl].Get());
     commands.Dispatch((trW + 7u) / 8u, (trH + 7u) / 8u, 1);
 
     if (slot.timestampHeap && slot.timestampReadback)
@@ -4876,7 +5222,9 @@ bool RecordD3D12RayTracingPreTransparent(D3D12Presentation& p, D3D12FrameContext
     }
 
     if (!uavBarrier(*targets.transparentReflection.Get(), "RT.TransReflSync")
-        || !use(*targets.transparentReflection.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, "RT.TransReflGraphicsRead"))
+        || !use(*targets.transparentReflection.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, "RT.TransReflGraphicsRead")
+        || (transHdrSource != targets.sourceHdr.Get()
+            && !use(*transHdrSource, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, "RT.RestoreBackdropColorRead")))
     {
         return false;
     }

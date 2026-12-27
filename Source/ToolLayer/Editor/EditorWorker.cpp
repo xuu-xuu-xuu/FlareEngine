@@ -148,8 +148,9 @@ Json FailedBuild(const fs::path& candidate,const Json& manifest,const fs::path& 
 int RunNativeEditorWorker(const EditorWorkerOptions& options);
 int RunManagedEditorWorker(const EditorWorkerOptions& options,const fs::path& engineRoot,const fs::path& userDirectory,EditorLoadingScreen& loading)
 {
-    std::size_t workflowStages=0,workflowStage=0;std::string workflowError;
+    std::size_t workflowStages=0,workflowStage=0;
 #if defined(FLARE_LOCAL_VALIDATION)
+    std::string workflowError;
     const bool workflow=!options.smokeWorkflow.empty();
     if(workflow&&!EditorSmokeDriver::ValidateWorkflow(options.projectRoot,options.smokeWorkflow,workflowStages,workflowError))return 2;
 #else

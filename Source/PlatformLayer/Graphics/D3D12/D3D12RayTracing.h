@@ -95,11 +95,12 @@ struct D3D12RayTracingTargets
     std::shared_ptr<D3D12DescriptorRange> transGraphicsSrv;
     UINT64 transAllocatedBytes = 0;
 
-    // 阶段 ④：ReSTIR DI 多局部光硬件直接光软阴影目标（双缓冲 RG32_UINT 蓄水池 + 半宽瞬态棋盘格 + 零额外最终输出纹理复用）
+    // 阶段 ④：ReSTIR DI 多局部光硬件直接光软阴影目标（双缓冲 RG32_UINT 蓄水池 + 16x16 瓦片光源裁剪 + 半宽瞬态棋盘格 + 零额外最终输出纹理复用）
     Microsoft::WRL::ComPtr<ID3D12Resource> directDiffuse;  // 指向本帧最终输出槽 diDiffHistory[directOutSlot]
     Microsoft::WRL::ComPtr<ID3D12Resource> directSpecular; // 指向本帧最终输出槽 diSpecHistory[directOutSlot]
     Microsoft::WRL::ComPtr<ID3D12Resource> diHalfDiff;     // 半宽紧凑棋盘格漫反射缓冲 (位于 transientHalfSlotA)
     Microsoft::WRL::ComPtr<ID3D12Resource> diHalfSpec;     // 半宽紧凑棋盘格高光缓冲 (位于 transientHalfSlotB)
+    Microsoft::WRL::ComPtr<ID3D12Resource> diLightTiles;   // 16x16 屏幕瓦片可达局部光列表 (R32_UINT，位于 transientHalfSlotB，0 额外显存)
     std::shared_ptr<D3D12DescriptorRange> directGraphicsSrvs;
     Microsoft::WRL::ComPtr<ID3D12Resource> diReservoir;
     Microsoft::WRL::ComPtr<ID3D12Resource> diReservoirTemp;
@@ -118,6 +119,7 @@ struct D3D12RayTracingTargets
     UINT64 visSceneToken = 0, indirectSceneToken = 0;
     UINT64 allocatedBytes = 0;
     UINT64 visScratchBytes = 0, indSvgfPingBytes = 0;
+    UINT64 targetsSerial = 0;
     bool radianceCacheNeedsClear = true;
 };
 
