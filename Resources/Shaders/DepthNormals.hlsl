@@ -48,6 +48,13 @@ float2 EncodeOctahedralNormal(float3 n)
     if(n.z<0)encoded=(1-abs(encoded.yx))*float2(encoded.x<0?-1:1,encoded.y<0?-1:1);
     return encoded;
 }
+float4 PackDepthNormalMaterial8(float3 linearColor,float metal,float rough,bool isUnlit)
+{
+    uint mQ=uint(round(saturate(metal)*7.0));
+    uint rQ=uint(round(saturate((max(rough,0.045)-0.045)*(1.0/0.955))*30.0));
+    float alphaCode=isUnlit?0.0:float(1u+mQ*31u+rQ)*(1.0/255.0);
+    return isUnlit?float4(0.0,0.0,0.0,0.0):float4(sqrt(saturate(linearColor)),alphaCode);
+}
 void EvaluateDepthNormalSurface(PixelInput input,bool frontFace,bool evaluateMaterial,out float2 outOctNormal,out float4 outMaterial)
 {
 #ifdef SE_DEPTH_NORMAL_BASIC
@@ -75,8 +82,7 @@ void EvaluateDepthNormalSurface(PixelInput input,bool frontFace,bool evaluateMat
 #else
         float3 factor=baseColor.rgb;
 #endif
-        float materialCode=round(mr.x*31)*32+round(mr.y*31);
-        outMaterial=float4(baseColorMap.Sample(materialSampler,input.uv).rgb*factor,options.y>.5?-1:materialCode);
+        outMaterial=PackDepthNormalMaterial8(baseColorMap.Sample(materialSampler,input.uv).rgb*factor,mr.x,max(0.045,mr.y),options.y>.5);
     }
 #elif defined(SE_MATERIAL_SURFACE) && defined(SE_USER_SURFACE)
     ApplyLodCoverage(options.w,input.position.xy);
@@ -148,8 +154,7 @@ void EvaluateDepthNormalSurface(PixelInput input,bool frontFace,bool evaluateMat
     }
     outOctNormal=EncodeOctahedralNormal(n);
     bool isUnlit=(options.y>0.5)||(FLARE_SHADING_MODE==1);
-    float materialCode=round(metal*31)*32+round(rough*31);
-    outMaterial=float4(color,isUnlit?-1:materialCode);
+    outMaterial=PackDepthNormalMaterial8(color,metal,rough,isUnlit);
 #else
     ApplyLodCoverage(options.w,input.position.xy);
     bool logicalFront=frontFace==(parameters.w>0);
@@ -191,9 +196,8 @@ void EvaluateDepthNormalSurface(PixelInput input,bool frontFace,bool evaluateMat
 #else
         float3 factor=baseColor.rgb;
 #endif
-        // alpha 内的 0..1023 在 FP16 中完全精确。-1 表示自发光着色，不接收漫反射或镜面合成。
-        float materialCode=round(metal*31)*32+round(rough*31);
-        outMaterial=float4(baseColorMap.Sample(materialSampler,input.uv).rgb*factor,options.y>.5?-1:materialCode);
+        // R8G8B8A8_UNORM 紧凑 32-bit 材质 G-Buffer：rgb=sqrt(albedo) 伽马 2.0 编码，a=0 表示自发光/天空，1..248 编码 8 档金属×31 档粗糙度。
+        outMaterial=PackDepthNormalMaterial8(baseColorMap.Sample(materialSampler,input.uv).rgb*factor,metal,rough,options.y>.5);
     }
 #endif
 }
@@ -214,9 +218,10 @@ float4 PSTransparentGbuffer(PixelInput input,bool frontFace:SV_IsFrontFace):SV_T
 {
     float2 octNormal;float4 material;
     EvaluateDepthNormalSurface(input,frontFace,true,octNormal,material);
-    if(material.a<0.0)return float4(0.0,0.0,0.0,0.0);
-    float rough=max(0.045,float(uint(round(material.a))%32u)/31.0);
-    return float4(saturate(octNormal*0.5+0.5),saturate(rough),1.0);
+    uint packedMat=uint(round(saturate(material.a)*255.0));
+    uint code=(packedMat>0u)?min(packedMat-1u,247u):0u;
+    float rough=0.045+float(code%31u)*(0.955/30.0);
+    return (packedMat==0u)?float4(0.0,0.0,0.0,0.0):float4(saturate(octNormal*0.5+0.5),saturate(rough),1.0);
 }
 #ifdef SE_DEPTH_NORMAL_MOTION
 #ifdef SE_VERTEX_COMPRESSED

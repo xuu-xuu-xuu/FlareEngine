@@ -94,6 +94,19 @@ float3 DecodeOctNormal(float2 packed)
     return SafeUnit(n, float3(0.0, 1.0, 0.0));
 }
 
+float3 LoadIndMomentNormal(int2 halfPx)
+{
+    return DecodeOctNormal(texMoments.Load(int3(halfPx, 0)).xy * 2.0 - 1.0);
+}
+
+float UnpackSceneRoughnessN(float rawA)
+{
+    uint packed = uint(round(saturate(rawA) * 255.0));
+    if (packed == 0u) return 0.5;
+    uint code = min(packed - 1u, 247u);
+    return 0.045 + float(code % 31u) * (0.955 / 30.0);
+}
+
 int2 HalfToFullPixel(int2 halfPixel, uint frameIdx)
 {
     int2 scale = max(int2(1, 1), int2(round(rtViewport.xy * rtHalfViewport.zw)));
@@ -284,10 +297,8 @@ void GatherIndQuarter16(int2 qCoord, int2 halfExtent, bool useMotion, out Half8 
         float4 mom = texMoments.Load(int3(srcHalf, 0));
 
         int2 fullPx = HalfToFullPixel(srcHalf, rtFlags.x);
-        worldNSum += DecodeOctNormal(mom.xy);
-        float matA = sceneMaterial.Load(int3(fullPx, 0)).a;
-        uint code = matA >= 0.0 ? uint(round(matA)) : 16u;
-        float rough = max(0.045, float(code % 32u) / 31.0);
+        worldNSum += DecodeOctNormal(mom.xy * 2.0 - 1.0);
+        float rough = UnpackSceneRoughnessN(sceneMaterial.Load(int3(fullPx, 0)).a);
 
         float c14 = 0.0, c15 = 0.0;
         if (useMotion)
@@ -302,7 +313,7 @@ void GatherIndQuarter16(int2 qCoord, int2 halfExtent, bool useMotion, out Half8 
                      log(1.0 + max(0.0, gHist.b)), SignedLog1p(sHist.r));
         s1 += float4(SignedLog1p(sHist.g), SignedLog1p(sHist.b), log(1.0 + viewDist), 0.0);
         s2 += float4(0.0, 0.0, hitT.y / (hitT.y + viewDist + 1e-4), hitT.x / (hitT.x + viewDist + 1e-4));
-        s3 += float4(rough, saturate(mom.z / 24.0), c14, c15);
+        s3 += float4(rough, saturate(mom.z), c14, c15);
         wCnt += 1.0;
     }
     if (wCnt < 0.5)
@@ -675,14 +686,12 @@ void CSIndPassA(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID,
     float3 centerGi = texHistB.Load(int3(halfPixel, 0)).rgb;
     float2 hitT = max(0.0, texHitHist.Load(int3(halfPixel, 0)));
     float4 mom0 = texMoments.Load(int3(halfPixel, 0));
-    float3 n0 = DecodeOctNormal(mom0.xy);
+    float3 n0 = DecodeOctNormal(mom0.xy * 2.0 - 1.0);
     float3 viewN0 = SafeUnit(mul((float3x3)rtViewFromWorld, n0), float3(0.0, 0.0, 1.0));
-    float histNorm = saturate(mom0.z / 24.0);
+    float histNorm = saturate(mom0.z);
 
     int2 fullPx0 = HalfToFullPixel(halfPixel, rtFlags.x);
-    float matA = sceneMaterial.Load(int3(fullPx0, 0)).a;
-    uint code = matA >= 0.0 ? uint(round(matA)) : 16u;
-    float rough = max(0.045, float(code % 32u) / 31.0);
+    float rough = UnpackSceneRoughnessN(sceneMaterial.Load(int3(fullPx0, 0)).a);
 
     float fx = (float(halfPixel.x) + 0.5) * scaleX - 0.5;
     float fy = (float(halfPixel.y) + 0.5) * scaleY - 0.5;
@@ -766,7 +775,7 @@ void CSIndPassA(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID,
         float dzEff = max(0.0, abs(zTap - z0) - slopePerPx * dist);
         float dz = dzEff * invSigmaZGiA;
         if (idx >= 4 && dz > 4.0) continue;
-        float3 nTap = DecodeOctNormal(texMoments.Load(int3(q, 0)).xy);
+        float3 nTap = LoadIndMomentNormal(q);
         float cosN = saturate(dot(n0, nTap));
         if (idx < 4)
         {
@@ -795,7 +804,7 @@ void CSIndPassA(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID,
                     int2 q = clamp(halfPixel + int2(dx, dy), int2(0, 0), halfExtent - 1);
                     float zq = texHistA.Load(int3(q, 0)).w;
                     if (zq <= 0.0) continue;
-                    float3 nq = DecodeOctNormal(texMoments.Load(int3(q, 0)).xy);
+                    float3 nq = LoadIndMomentNormal(q);
                     float tapDist = length(float2(dx, dy));
                     float dzEff = max(0.0, abs(zq - z0) - slopePerPx * tapDist);
                     float dz = dzEff * invSigmaZGiA;
@@ -855,7 +864,7 @@ void CSIndPassA(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID,
                 if (tSpH.w <= 0.0) continue;
                 dz = max(0.0, abs(tSpH.w - z0) - slopePerPx * dist) * invSigmaZSpec;
                 if (dz > 4.0) continue;
-                float3 nTap = DecodeOctNormal(texMoments.Load(int3(q, 0)).xy);
+                float3 nTap = LoadIndMomentNormal(q);
                 cosN = saturate(dot(n0, nTap));
             }
             if (cosN < 0.65) continue;
@@ -881,7 +890,7 @@ void CSIndPassA(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThreadID,
                         int2 q = clamp(halfPixel + int2(dx, dy), int2(0, 0), halfExtent - 1);
                         float zq = texHistA.Load(int3(q, 0)).w;
                         if (zq <= 0.0) continue;
-                        float3 nq = DecodeOctNormal(texMoments.Load(int3(q, 0)).xy);
+                        float3 nq = LoadIndMomentNormal(q);
                         float tapDist = length(float2(dx, dy));
                         float dzEff = max(0.0, abs(zq - z0) - slopePerPx * tapDist);
                         float dz = dzEff * invSigmaZSpec;
@@ -945,14 +954,12 @@ void CSApplyNeuralKernel(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThr
     float minCrossCos = cPreSp.w;
     float2 hitT = max(0.0, texHitHist.Load(int3(halfPixel, 0)));
     float4 mom0 = texMoments.Load(int3(halfPixel, 0));
-    float3 n0 = DecodeOctNormal(mom0.xy);
+    float3 n0 = DecodeOctNormal(mom0.xy * 2.0 - 1.0);
     float3 viewN0 = SafeUnit(mul((float3x3)rtViewFromWorld, n0), float3(0.0, 0.0, 1.0));
-    float histNorm = saturate(mom0.z / 24.0);
+    float histNorm = saturate(mom0.z);
 
     int2 fullPx0 = HalfToFullPixel(halfPixel, rtFlags.x);
-    float matA = sceneMaterial.Load(int3(fullPx0, 0)).a;
-    uint code = matA >= 0.0 ? uint(round(matA)) : 16u;
-    float rough = max(0.045, float(code % 32u) / 31.0);
+    float rough = UnpackSceneRoughnessN(sceneMaterial.Load(int3(fullPx0, 0)).a);
 
     float fx = (float(halfPixel.x) + 0.5) * scaleX - 0.5;
     float fy = (float(halfPixel.y) + 0.5) * scaleY - 0.5;
@@ -1041,7 +1048,7 @@ void CSApplyNeuralKernel(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThr
         float dzEff = max(0.0, abs(zTap - z0) - slopePerPx * dist);
         float dz = dzEff * invSigmaZGiB;
         if (idx > 4 && dz > 4.0) continue;
-        float3 nTap = DecodeOctNormal(texMoments.Load(int3(q, 0)).xy);
+        float3 nTap = LoadIndMomentNormal(q);
         float cosN = saturate(dot(n0, nTap));
         if (idx <= 4) crossCosNB[idx - 1] = cosN;
         if (dz > 4.0 || cosN < 0.55) continue;
@@ -1143,7 +1150,7 @@ void CSApplyNeuralKernel(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThr
                 if (zTap <= 0.0) continue;
                 dz = max(0.0, abs(zTap - z0) - slopePerPx * tapDist) * invSigmaZSpec;
                 if (dz > 4.0) continue;
-                float3 nTap = DecodeOctNormal(texMoments.Load(int3(q, 0)).xy);
+                float3 nTap = LoadIndMomentNormal(q);
                 cosN = saturate(dot(n0, nTap));
             }
             if (cosN < 0.65) continue;

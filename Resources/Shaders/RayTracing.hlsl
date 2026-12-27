@@ -267,6 +267,58 @@ float Luminance(float3 c)
     return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
+bool UnpackSceneMaterial(float4 raw, out float3 albedo, out float metal, out float rough)
+{
+    uint packed = uint(round(saturate(raw.a) * 255.0));
+    bool isLit = (packed != 0u);
+    uint code = isLit ? min(packed - 1u, 247u) : 0u;
+    albedo = isLit ? (raw.rgb * raw.rgb) : float3(0.0, 0.0, 0.0);
+    metal = isLit ? (float(code / 31u) * (1.0 / 7.0)) : 0.0;
+    rough = isLit ? (0.045 + float(code % 31u) * (0.955 / 30.0)) : 0.5;
+    return isLit;
+}
+
+bool UnpackSceneRoughness(float rawA, out float rough)
+{
+    uint packed = uint(round(saturate(rawA) * 255.0));
+    bool isLit = (packed != 0u);
+    uint code = isLit ? min(packed - 1u, 247u) : 0u;
+    rough = isLit ? (0.045 + float(code % 31u) * (0.955 / 30.0)) : 0.5;
+    return isLit;
+}
+
+float2 PackHitOct2(float2 oct)
+{
+    if (oct.x > 1.5) return float2(0.0, 0.0);
+    return (round(saturate(oct * 0.5 + 0.5) * 254.0) + 1.0) * (1.0 / 255.0);
+}
+
+float4 PackHitNorm4(float2 giOct, float2 specOct)
+{
+    return float4(PackHitOct2(giOct), PackHitOct2(specOct));
+}
+
+float4 UnpackHitNorm4(float4 raw)
+{
+    float2 giOct = (raw.x < (0.5 / 255.0)) ? float2(2.0, 2.0) : ((raw.xy * 255.0 - 1.0) * (1.0 / 127.0) - 1.0);
+    float2 spOct = (raw.z < (0.5 / 255.0)) ? float2(2.0, 2.0) : ((raw.zw * 255.0 - 1.0) * (1.0 / 127.0) - 1.0);
+    return float4(giOct, spOct);
+}
+
+float4 PackIndMoments(float2 octN, float histLen, float varEst)
+{
+    return float4(saturate(octN * 0.5 + 0.5),
+                  saturate(histLen * (1.0 / 24.0)),
+                  saturate(sqrt(max(0.0, varEst) * 0.25)));
+}
+
+void UnpackIndMoments(float4 raw, out float3 worldN, out float histLen, out float varEst)
+{
+    worldN = DecodeOctNormal(raw.xy * 2.0 - 1.0);
+    histLen = raw.z * 24.0;
+    varEst = (raw.w * raw.w) * 4.0;
+}
+
 #ifndef SE_RT_COMPOSITE_ONLY
 
 bool EvaluateCandidateAlphaMask(uint instId, uint primIdx, float2 bary)
@@ -1175,23 +1227,21 @@ void CSTraceIndirect(uint3 dispatchId : SV_DispatchThreadID)
     {
         rtOutA[halfPixel] = 0.0;
         rtOutB[halfPixel] = 0.0;
-        rtOutC[halfPixel] = float4(2.0, 2.0, 2.0, 2.0);
+        rtOutC[halfPixel] = 0.0;
         rtVisibilityOut[halfPixel] = float2(rtTracingParams.y, rtTracingParams.y);
         return;
     }
 
-    float4 mat = sceneMaterial.Load(int3(fullPixel, 0));
-    if (mat.a < 0.0)
+    float rough;
+    if (!UnpackSceneRoughness(sceneMaterial.Load(int3(fullPixel, 0)).a, rough))
     {
         rtOutA[halfPixel] = 0.0;
         rtOutB[halfPixel] = 0.0;
-        rtOutC[halfPixel] = float4(2.0, 2.0, 2.0, 2.0);
+        rtOutC[halfPixel] = 0.0;
         rtVisibilityOut[halfPixel] = float2(rtTracingParams.y, rtTracingParams.y);
         return;
     }
 
-    uint code = uint(round(max(0.0, mat.a)));
-    float rough = max(0.045, (code % 32u) / 31.0);
     float3 viewPos = ViewPosAt(FullUv(fullPixel), depth);
     float viewDist = max(1e-4, -viewPos.z);
     float3 worldPos = WorldPosFromView(viewPos);
@@ -1246,7 +1296,7 @@ void CSTraceIndirect(uint3 dispatchId : SV_DispatchThreadID)
 
     rtOutA[halfPixel] = specOut;
     rtOutB[halfPixel] = giOut;
-    rtOutC[halfPixel] = float4(giHitOct, specHitOct);
+    rtOutC[halfPixel] = PackHitNorm4(giHitOct, specHitOct);
     rtVisibilityOut[halfPixel] = float2(specHitT, giHitT);
 }
 
@@ -1293,7 +1343,7 @@ void CSReuseIndirectGI(uint3 dispatchId : SV_DispatchThreadID)
     }
 
     float3 selfGi = rtInputB.Load(int3(halfPixel, 0)).rgb;
-    float4 selfRes = rtInputC.Load(int3(halfPixel, 0));
+    float4 selfRes = UnpackHitNorm4(rtInputC.Load(int3(halfPixel, 0)));
     float2 selfHit2 = rtInputRgA.Load(int3(halfPixel, 0));
     float selfSpecHitT = selfHit2.x;
     float selfHitT = selfHit2.y;
@@ -1369,7 +1419,7 @@ void CSReuseIndirectGI(uint3 dispatchId : SV_DispatchThreadID)
                 mcSum += gSelfAtI / max(gSelfAtI + gSelfAtJ, 1e-12);
             }
 
-            float4 resJ = rtInputC.Load(int3(q, 0));
+            float4 resJ = UnpackHitNorm4(rtInputC.Load(int3(q, 0)));
             if (resJ.x > 1.5) continue;
             float3 giJ = rtInputB.Load(int3(q, 0)).rgb;
             float lumJ = Luminance(giJ);
@@ -1446,10 +1496,9 @@ void CSReuseIndirectGI(uint3 dispatchId : SV_DispatchThreadID)
     // 2) 满配方案 B：4 邻域自归一化 Pairwise-MIS GGX 镜面空间复用（三维视差重连 + 可见性防漏光）-> rtOutB (specReused)
     if (doSpec)
     {
-        float matAI = sceneMaterial.Load(int3(fullPxI, 0)).a;
-        uint codeI = matAI >= 0.0 ? uint(round(matAI)) : 16u;
-        float roughI = max(0.045, float(codeI % 32u) / 31.0);
-        if (rtIndirectFlags.x == 0u || matAI < 0.0 || roughI < 0.065 || roughI > rtTracingParams.w)
+        float roughI;
+        bool litI = UnpackSceneRoughness(sceneMaterial.Load(int3(fullPxI, 0)).a, roughI);
+        if (rtIndirectFlags.x == 0u || !litI || roughI < 0.065 || roughI > rtTracingParams.w)
         {
             rtOutB[halfPixel] = selfSpec;
             return;
@@ -1489,9 +1538,8 @@ void CSReuseIndirectGI(uint3 dispatchId : SV_DispatchThreadID)
             int2 fullPxJ = HalfToFullPixel(q, rtFlags.x);
             float dJ = sceneDepth.Load(int3(fullPxJ, 0));
             if (dJ >= 1.0) continue;
-            float matAJ = sceneMaterial.Load(int3(fullPxJ, 0)).a;
-            if (matAJ < 0.0) continue;
-            float roughJ = max(0.045, float(uint(round(matAJ)) % 32u) / 31.0);
+            float roughJ;
+            if (!UnpackSceneRoughness(sceneMaterial.Load(int3(fullPxJ, 0)).a, roughJ)) continue;
             if (abs(roughI - roughJ) > 0.08) continue;
 
             float3 nJ = DecodeOctNormal(sceneNormal.Load(int3(fullPxJ, 0)));
@@ -1504,7 +1552,7 @@ void CSReuseIndirectGI(uint3 dispatchId : SV_DispatchThreadID)
             float3 vJ = SafeUnit(cameraWorld - xJ, nJ);
             float alphaJ = roughJ * roughJ;
             float3 dirJ = ReconstructSpecRayDir(q, rtFlags.x, vJ, nJ, roughJ);
-            float4 resJ = rtInputC.Load(int3(q, 0));
+            float4 resJ = UnpackHitNorm4(rtInputC.Load(int3(q, 0)));
             float hitTSpecJ = rtInputRgA.Load(int3(q, 0)).x;
             bool hasHitJ = (resJ.z <= 1.5 && hitTSpecJ > 0.004);
 
@@ -1654,9 +1702,8 @@ void CSTemporalIndirect(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThre
     float3 worldPos = WorldPosFromView(viewPos);
     float2 currOctN = sceneNormal.Load(int3(fullPixel, 0));
     float3 currN = gsIndTempN[cIdx];
-    float4 mat = sceneMaterial.Load(int3(fullPixel, 0));
-    uint code = uint(round(max(0.0, mat.a)));
-    float rough = max(0.045, (code % 32u) / 31.0);
+    float rough;
+    UnpackSceneRoughness(sceneMaterial.Load(int3(fullPixel, 0)).a, rough);
 
     float3 specM1 = 0.0, specM2 = 0.0, giM1 = 0.0, giM2 = 0.0;
     float boxW = 0.0;
@@ -1740,16 +1787,17 @@ void CSTemporalIndirect(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThre
                         int2 tc = clamp(baseTc + int2(ox, oy), int2(0, 0), extent - 1);
                         float4 pSpec = rtInputC.Load(int3(tc, 0));
                         if (pSpec.w <= 0.0 || abs(pSpec.w - currSpec.w) > depthTol) continue;
-                        float4 pMom = rtInputE.Load(int3(tc, 0));
-                        float3 prevN = DecodeOctNormal(pMom.xy);
+                        float3 prevN;
+                        float pHistLen, pVar;
+                        UnpackIndMoments(rtInputE.Load(int3(tc, 0)), prevN, pHistLen, pVar);
                         if (dot(currN, prevN) < 0.82) continue;
                         float4 pGi = rtInputD.Load(int3(tc, 0));
                         float2 pHit = rtInputRgB.Load(int3(tc, 0));
                         hSpecSum += pSpec.rgb * bw;
                         hGiSum += pGi.rgb * bw;
                         hHitSum += pHit * bw;
-                        hVarSum += max(0.0, pMom.w) * bw;
-                        hLenSum += max(1.0, pMom.z) * bw;
+                        hVarSum += max(0.0, pVar) * bw;
+                        hLenSum += max(1.0, pHistLen) * bw;
                         wSum += bw;
                     }
                 }
@@ -1786,7 +1834,7 @@ void CSTemporalIndirect(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThre
                             int2 tcV = clamp(baseTcV + int2(ox, oy), int2(0, 0), extent - 1);
                             float4 pSpecV = rtInputC.Load(int3(tcV, 0));
                             if (pSpecV.w <= 0.0 || abs(pSpecV.w - currSpec.w) > virtDepthTol) continue;
-                            float3 prevNV = DecodeOctNormal(rtInputE.Load(int3(tcV, 0)).xy);
+                            float3 prevNV = DecodeOctNormal(rtInputE.Load(int3(tcV, 0)).xy * 2.0 - 1.0);
                             if (dot(currN, prevNV) < 0.94) continue;
                             hSpecVirt += pSpecV.rgb * bw;
                             wSumV += bw;
@@ -1845,7 +1893,7 @@ void CSTemporalIndirect(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThre
 
     rtOutA[halfPixel] = float4(accumSpec, currSpec.w);
     rtOutB[halfPixel] = float4(accumGi, max(1e-4, varEst));
-    rtOutC[halfPixel] = float4(currOctN, histLen, max(1e-4, varEst));
+    rtOutC[halfPixel] = PackIndMoments(currOctN, histLen, max(1e-4, varEst));
     rtVisibilityOut[halfPixel] = accumHitT;
 }
 
@@ -1867,13 +1915,13 @@ void CSATrousIndirect(uint3 dispatchId : SV_DispatchThreadID)
 
     int2 fullPixel = HalfToFullPixel(halfPixel, rtFlags.x);
     float3 centerN = DecodeOctNormal(sceneNormal.Load(int3(fullPixel, 0)));
-    float4 mat = sceneMaterial.Load(int3(fullPixel, 0));
-    uint code = uint(round(max(0.0, mat.a)));
-    float rough = max(0.045, (code % 32u) / 31.0);
+    float rough;
+    UnpackSceneRoughness(sceneMaterial.Load(int3(fullPixel, 0)).a, rough);
 
     int stepSize = max(1, int(rtPassParams.x));
     float sigmaZ = max(0.04, centerSpec.w * 0.015 * float(stepSize));
-    float varMetric = max(0.02, rtInputC.Load(int3(halfPixel, 0)).w);
+    float mRawW = rtInputC.Load(int3(halfPixel, 0)).w;
+    float varMetric = max(0.02, (mRawW * mRawW) * 4.0);
     float sigmaGiL = max(0.06, 3.5 * varMetric);
     float sigmaSpecL = max(0.04, (0.5 + 4.0 * rough) * varMetric);
     bool blurSpec = rough > 0.09;
@@ -2276,17 +2324,14 @@ void CSRestirDiTemporal(uint3 dispatchId : SV_DispatchThreadID)
         return;
     }
 
-    float4 mat = sceneMaterial.Load(int3(gPx, 0));
-    if (mat.a < 0.0)
+    float3 albedo;
+    float metal, rough;
+    if (!UnpackSceneMaterial(sceneMaterial.Load(int3(gPx, 0)), albedo, metal, rough))
     {
         rtReservoirOut[pixel] = uint2(0u, 0u);
         return;
     }
-
-    uint code = uint(round(max(0.0, mat.a)));
-    float metal = float(code / 32u) / 31.0;
-    float rough = max(0.045, float(code % 32u) / 31.0);
-    float3 albedo = max(mat.rgb, 0.02);
+    albedo = max(albedo, 0.02);
 
     float3 viewPos = ViewPosAt(FullUv(gPx), depth);
     float viewDist = max(1e-4, -viewPos.z);
@@ -2436,6 +2481,7 @@ void CSRestirDiSpatial(uint3 dispatchId : SV_DispatchThreadID)
     int parity = (cbStep > 1) ? int((dispatchId.y + rtFlags.x) & 1u) : 0;
     int2 pixel = int2(int(dispatchId.x) * cbStep + parity, int(dispatchId.y));
     if (any(pixel >= extent)) return;
+    int2 outPx = (cbStep > 1) ? int2(dispatchId.xy) : pixel;
 
     uint polyCount = rtExtraFlags.y >> 16u;
     int2 gPx = VisToFullPixel(pixel, rtFlags.x);
@@ -2443,24 +2489,21 @@ void CSRestirDiSpatial(uint3 dispatchId : SV_DispatchThreadID)
     if (depth >= 1.0 || polyCount == 0u)
     {
         rtReservoirOut[pixel] = uint2(0u, 0u);
-        rtOutA[pixel] = 0.0;
-        rtOutB[pixel] = 0.0;
+        rtOutA[outPx] = 0.0;
+        rtOutB[outPx] = 0.0;
         return;
     }
 
-    float4 mat = sceneMaterial.Load(int3(gPx, 0));
-    if (mat.a < 0.0)
+    float3 albedo;
+    float metal, rough;
+    if (!UnpackSceneMaterial(sceneMaterial.Load(int3(gPx, 0)), albedo, metal, rough))
     {
         rtReservoirOut[pixel] = uint2(0u, 0u);
-        rtOutA[pixel] = 0.0;
-        rtOutB[pixel] = 0.0;
+        rtOutA[outPx] = 0.0;
+        rtOutB[outPx] = 0.0;
         return;
     }
-
-    uint code = uint(round(max(0.0, mat.a)));
-    float metal = float(code / 32u) / 31.0;
-    float rough = max(0.045, float(code % 32u) / 31.0);
-    float3 albedo = max(mat.rgb, 0.02);
+    albedo = max(albedo, 0.02);
 
     float3 viewPos = ViewPosAt(FullUv(gPx), depth);
     float viewDist = max(1e-4, -viewPos.z);
@@ -2544,12 +2587,12 @@ void CSRestirDiSpatial(uint3 dispatchId : SV_DispatchThreadID)
         float qZ = FastLinearViewZ(dQ);
         if (abs(qZ - viewDist) > geomDepthTol) continue;
 
-        float4 qMat = float4(0.02, 0.02, 0.02, 0.0);
+        float4 qMat = float4(0.14142136, 0.14142136, 0.14142136, 17.0 / 255.0);
         float3 qWorldPos = worldPos;
         if (selfW > 0.0 || qW > 0.0)
         {
             qMat = sceneMaterial.Load(int3(gQ, 0));
-            if (qMat.a < 0.0) continue;
+            if (qMat.a < (0.5 / 255.0)) continue;
             qWorldPos = WorldPosFromView(ViewPosAt(FullUv(gQ), dQ));
         }
 
@@ -2594,11 +2637,10 @@ void CSRestirDiSpatial(uint3 dispatchId : SV_DispatchThreadID)
             uint qMc = (qW > 0.0) ? min(qM, 6u) : 1u;
             sumValidM += qMc;
 
-            float4 qMat = qMats[k];
-            uint qCode = uint(round(max(0.0, qMat.a)));
-            float qMetal = float(qCode / 32u) / 31.0;
-            float qRough = max(0.045, float(qCode % 32u) / 31.0);
-            float3 qAlbedo = max(qMat.rgb, 0.02);
+            float3 qAlbedo;
+            float qMetal, qRough;
+            UnpackSceneMaterial(qMats[k], qAlbedo, qMetal, qRough);
+            qAlbedo = max(qAlbedo, 0.02);
             float3 qWorldPos = qWorldPositions[k];
             float3 qN = DecodeOctNormal(qOctN);
             float3 qV = SafeUnit(cameraWorld - qWorldPos, qN);
@@ -2702,8 +2744,8 @@ void CSRestirDiSpatial(uint3 dispatchId : SV_DispatchThreadID)
 
     uint packedM = min(selfM + sumValidM, 15u);
     rtReservoirOut[pixel] = PackDiReservoir(chosenLight, packedM, false, chosenUv, finalW, currOctN);
-    rtOutA[pixel] = float4(outDiff, 0.0);
-    rtOutB[pixel] = float4(outSpec, 0.0);
+    rtOutA[outPx] = float4(outDiff, 0.0);
+    rtOutB[outPx] = float4(outSpec, 0.0);
 }
 
 groupshared float4 gsDiDiffZ[180]; // 18x10 (Halo=1) 共享瓦片 (diff.rgb, viewDist)
@@ -2731,7 +2773,7 @@ void CSRestirDiDenoise(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThrea
         {
             int2 gQ = VisToFullPixel(q, rtFlags.x);
             float qD = sceneDepth.Load(int3(gQ, 0));
-            if (qD < 1.0 && sceneMaterial.Load(int3(gQ, 0)).a >= 0.0)
+            if (qD < 1.0 && sceneMaterial.Load(int3(gQ, 0)).a >= (0.5 / 255.0))
             {
                 qZ = FastLinearViewZ(qD);
                 qOctN = sceneNormal.Load(int3(gQ, 0));
@@ -2745,8 +2787,9 @@ void CSRestirDiDenoise(uint3 groupId : SV_GroupID, uint3 localId : SV_GroupThrea
         float3 dVal = 0.0, sVal = 0.0;
         if (qZ > 0.0 && qActive)
         {
-            dVal = rtInputA.Load(int3(q, 0)).rgb;
-            sVal = rtInputB.Load(int3(q, 0)).rgb;
+            int2 rawQ = (cbStep > 1) ? int2(q.x >> 1, q.y) : q;
+            dVal = rtInputA.Load(int3(rawQ, 0)).rgb;
+            sVal = rtInputB.Load(int3(rawQ, 0)).rgb;
         }
         gsDiDiffZ[idx] = float4(dVal, qZ);
         gsDiSpec[idx] = sVal;
@@ -2927,8 +2970,8 @@ void CSRestirDiSpatialFilter(uint3 dispatchId : SV_DispatchThreadID)
     }
 
     int2 gCenter = VisToFullPixel(pixel, rtFlags.x);
-    float4 mat = sceneMaterial.Load(int3(gCenter, 0));
-    if (mat.a < 0.0)
+    float rough;
+    if (!UnpackSceneRoughness(sceneMaterial.Load(int3(gCenter, 0)).a, rough))
     {
         rtOutA[pixel] = 0.0;
         rtOutB[pixel] = 0.0;
@@ -2957,8 +3000,6 @@ void CSRestirDiSpatialFilter(uint3 dispatchId : SV_DispatchThreadID)
 
     float3 centerN = DecodeOctNormal(cOctN);
     float varMetric = max(1e-4, varValid.x * varValid.x);
-    uint code = uint(round(max(0.0, mat.a)));
-    float rough = max(0.045, float(code % 32u) / 31.0);
 
     float invSigmaZ = 1.0 / max(0.03, centerZ * 0.02);
     float invSigmaDiffL = 1.0 / max(0.08, 4.0 * varMetric);
@@ -3040,12 +3081,10 @@ float4 PSComposite(float4 position : SV_POSITION) : SV_Target
     float depth = sceneDepth.Load(int3(pixel, 0));
     if (depth >= 1.0) return baseHdr;
 
-    float4 material = sceneMaterial.Load(int3(pixel, 0));
-    if (material.a < 0.0) return baseHdr;
-
-    uint code = uint(round(max(0.0, material.a)));
-    float metal = (code / 32u) / 31.0;
-    float rough = max(0.045, (code % 32u) / 31.0);
+    float3 matAlbedo;
+    float metal, rough;
+    if (!UnpackSceneMaterial(sceneMaterial.Load(int3(pixel, 0)), matAlbedo, metal, rough))
+        return baseHdr;
 
     float3 viewPos = ViewPosAt(FullUv(pixel), depth);
     float viewDist = max(1e-4, -viewPos.z);
@@ -3116,12 +3155,12 @@ float4 PSComposite(float4 position : SV_POSITION) : SV_Target
     }
 
     float3 result = baseHdr.rgb;
-    float3 f0 = lerp(float3(0.04, 0.04, 0.04), material.rgb, metal);
+    float3 f0 = lerp(float3(0.04, 0.04, 0.04), matAlbedo, metal);
 
     if (rtIndirectFlags.y != 0u && rtStrengths.w > 0.0 && metal < 1.0 && (wGiTotal > 1e-5 || hasValidTap))
     {
         float3 giIrradiance = (wGiTotal > 1e-5) ? (upsampledGi / wGiTotal) : bestGi;
-        float3 diffuseBrdf = (1.0 - metal) * material.rgb * (1.0 - f0);
+        float3 diffuseBrdf = (1.0 - metal) * matAlbedo * (1.0 - f0);
         result += rtStrengths.w * giIrradiance * diffuseBrdf;
     }
 

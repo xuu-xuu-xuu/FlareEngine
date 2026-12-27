@@ -14,7 +14,7 @@
 ┌─────────────────────────────────┐               │
 │  2. DepthNormals Prepass        │               │  ┌──────────────────────────────────┐
 │  D32 深度 + RG16F 世界几何法线   │               │  │  3. LightClustering Compute      │
-│  (+ 可选 RGBA16F 材质供 SSGI/RT) │               │  │  16×9×24 = 3456 簇，最多 256 点光 │
+│  (+ 可选 RGBA8_UNORM 材质 G-Buf)│               │  │  16×9×24 = 3456 簇，最多 256 点光 │
 └───────────────┬─────────────────┘               │  │  每簇保留最近 32 盏，溢出回退前 8  │
                 │                                 │  └────────────────┬─────────────────┘
                 ▼                                 │                   │ t9..t12
@@ -257,7 +257,7 @@ if (blockers > 0)
 [`D3D12DepthNormals`](https://github.com/xuu-xuu-xuu/FlareEngine/blob/4030e29/Source/PlatformLayer/Graphics/D3D12/D3D12DepthNormals.cpp#L80) 在不透明主着色之前运行，复用与主绘制**完全一致的顶点着色器**（包含蒙皮和顶点压缩）与 Alpha 裁切覆盖规则，输出：
 - `D32_FLOAT` 完整深度（`DepthNormals.Depth`）；
 - `RG16_FLOAT` 八面体编码世界空间几何法线（`DepthNormals.WorldGeometricOct`）；
-- 当室内光照（SSGI/SSR）或硬件间接光追启用时，同步输出 `RGBA16_FLOAT` 表面材质缓冲（`DepthNormals.Material`）；
+- 当室内光照（SSGI/SSR）、硬件间接光追或 `ReSTIR DI` 启用时，同步输出 `R8G8B8A8_UNORM` 32-bit 紧凑表面材质缓冲（`DepthNormals.Material`，伽马 2.0 反照率 + 8×31 金属粗糙度量化，`0` 表示自发光/天空，较 64-bit `RGBA16F` 减半显存与 MRT 带宽）；
 - 当启用 `TAA`、`TAAU` 或硬件光线追踪时，同步输出 `RG16_FLOAT` 逐物体精确去抖动运动向量（`DepthNormals.Velocity`，覆盖刚体、16B 压缩网格、Alpha-Mask、80B 骨骼蒙皮上一帧调色板与 `.fshader` 双时刻顶点动画，天空与新出生无历史实体写哨兵 `{2, 2}`）。
 
 只有当不透明绘制全部受支持且完整覆写预通道（`statistics.complete == true`）时，下游屏幕空间算法才消费这份几何缓冲，否则安全回退避免错误遮挡。

@@ -111,8 +111,8 @@ float3 SourceRadiance(int2 samplePixel,float3 samplePoint,float3 sampleNormal,fl
         if(depth>=1)continue;
         float3 delta=ViewAt(PixelUv(texel),depth)-samplePoint;
         if(abs(dot(delta,sampleNormal))>max(.06,-samplePoint.z*.01)||dot(ViewNormal(texel),sampleNormal)<.75)continue;
-        float code=sceneMaterial.Load(int3(texel,0)).a;
-        float fraction=code<0?1:1-(((uint)round(max(0,code)))/32)/31.0;
+        uint packedMat=(uint)round(saturate(sceneMaterial.Load(int3(texel,0)).a)*255.0);
+        float fraction=packedMat==0u?1.0:(1.0-min(1.0,float((packedMat-1u)/31u)*(1.0/7.0)));
         color+=max(sceneRadiance.Load(int3(texel,0)).rgb,0)*fraction;
     }
     return color*.2;
@@ -688,14 +688,16 @@ float4 PSMain(float4 position:SV_POSITION):SV_Target
     if(depth<1&&(strengths.x>0||strengths.y>0))
     {
         float4 material=sceneMaterial.Load(int3(pixel,0));
-        if(material.a>=0)
+        uint packedMat=(uint)round(saturate(material.a)*255.0);
+        if(packedMat>0u)
         {
-            uint code=(uint)round(material.a);
-            float metal=(code/32)/31.0,rough=max(.045,(code%32)/31.0);
+            uint code=packedMat-1u;
+            float3 albedo=material.rgb*material.rgb;
+            float metal=min(1.0,(code/31u)*(1.0/7.0)),rough=.045+(code%31u)*(.955/30.0);
             float3 n=ViewNormal(pixel),eye=Unit(nearView-p,float3(0,0,1));
-            float3 f0=lerp(.04.xxx,material.rgb,metal);
+            float3 f0=lerp(.04.xxx,albedo,metal);
             if(strengths.x>0&&metal<1)
-                color.rgb+=strengths.x*ReconstructDiffuse(pixel,p,n)*((1-metal)*material.rgb*(1-f0));
+                color.rgb+=strengths.x*ReconstructDiffuse(pixel,p,n)*((1-metal)*albedo*(1-f0));
             if(strengths.y>0)
                 color.rgb+=strengths.y*ReflectedChange(p,n,eye,f0,rough);
         }

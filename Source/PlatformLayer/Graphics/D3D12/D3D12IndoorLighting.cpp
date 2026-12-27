@@ -263,7 +263,7 @@ bool RecordD3D12IndoorLighting(D3D12Presentation& p,D3D12FrameContext& frame,con
 
     view(0,output.radiance.Get(),DXGI_FORMAT_R16G16B16A16_FLOAT,D3D12_SRV_DIMENSION_TEXTURE2D);
     copy(1,target.views->Cpu());copy(2,target.views->Cpu(1));
-    if(target.material)copy(3,target.views->Cpu(2));else srv2d(3,nullptr);
+    if(target.material)copy(3,target.views->Cpu(2));else view(3,nullptr,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_SRV_DIMENSION_TEXTURE2D);
     if(content.environment)
     {
         for(UINT i=1;i<=2;++i)

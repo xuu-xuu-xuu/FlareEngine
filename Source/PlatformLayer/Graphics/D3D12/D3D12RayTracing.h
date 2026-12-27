@@ -67,20 +67,23 @@ struct D3D12RayTracingTargets
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> visMoments; // R32_UINT (fp16Z16, octNx8, octNy8)
 
     Microsoft::WRL::ComPtr<ID3D12Resource> sourceHdr;
-    Microsoft::WRL::ComPtr<ID3D12Resource> specRaw;
-    Microsoft::WRL::ComPtr<ID3D12Resource> specReused; // 满配方案 B：4 邻域自归一化 Pairwise-MIS GGX 镜面空间复用输出 (RGBA16F)
-    Microsoft::WRL::ComPtr<ID3D12Resource> giRaw;
-    Microsoft::WRL::ComPtr<ID3D12Resource> giReused; // 升级 ②：单帧 Pairwise-MIS 空间 ReSTIR GI 复用输出 (R11G11B10F)
+    Microsoft::WRL::ComPtr<ID3D12Resource> specReused;   // 4 邻域自归一化 Pairwise-MIS GGX 镜面空间复用 / 直通高光输出 (RGBA16F，位于 transientHalfSlotA)
+    Microsoft::WRL::ComPtr<ID3D12Resource> giReused;     // 单帧 Pairwise-MIS 空间 ReSTIR GI 复用 / 直通漫反射输出 (R11G11B10F)
+    Microsoft::WRL::ComPtr<ID3D12Resource> hitNormalRaw; // Pass 5 -> Pass 11 紧凑 32-bit 命中法线缓存 (RGBA8_UNORM，位于 transientHalfSlotB)
     Microsoft::WRL::ComPtr<ID3D12Resource> hitDistRaw;
-    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> indirectMoments;
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> indirectMoments; // RGBA8_UNORM (octN.xy, histNorm, sqrtVar)
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> specHistory;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> giHistory; // R11G11B10_FLOAT
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> hitDistHistory;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> specPing;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, 2> giPing;
     Microsoft::WRL::ComPtr<ID3D12Resource> radianceCache; // 65536 * 16B = 1 MiB L2-resident world-space hash cache
-    std::shared_ptr<D3D12TransientAliasSlot> transientTexSlot; // 跨阶段无重叠瞬态纹理共享物理槽 (visRaw / diReservoirTemp / sourceHdr)
+    std::shared_ptr<D3D12TransientAliasSlot> transientTexSlot;   // 全分辨率跨阶段瞬态槽 (visRaw / diReservoirTemp / sourceHdr)
+    std::shared_ptr<D3D12TransientAliasSlot> transientHalfSlotA; // 半屏瞬态槽 A (diHalfDiff / specReused / specPing[0])
+    std::shared_ptr<D3D12TransientAliasSlot> transientHalfSlotB; // 半屏瞬态槽 B (diHalfSpec / hitNormalRaw / giPing[0])
     UINT64 transientTexSlotBytes = 0;
+    UINT64 transientHalfSlotABytes = 0;
+    UINT64 transientHalfSlotBBytes = 0;
     std::shared_ptr<D3D12RayTracingNeuralTargets> neural;
 
     // 阶段 ③：水面与透明玻璃混合 DXR 反射目标（单张 32-bit R10G10B10A2 紧凑法线+粗糙度预绘，仅在透明反射激活时懒分配）
@@ -92,9 +95,11 @@ struct D3D12RayTracingTargets
     std::shared_ptr<D3D12DescriptorRange> transGraphicsSrv;
     UINT64 transAllocatedBytes = 0;
 
-    // 阶段 ④：ReSTIR DI 多局部光硬件直接光软阴影目标（双缓冲 RG32_UINT 蓄水池 + 双帧棋盘格采样）
-    Microsoft::WRL::ComPtr<ID3D12Resource> directDiffuse;
-    Microsoft::WRL::ComPtr<ID3D12Resource> directSpecular;
+    // 阶段 ④：ReSTIR DI 多局部光硬件直接光软阴影目标（双缓冲 RG32_UINT 蓄水池 + 半宽瞬态棋盘格 + 零额外最终输出纹理复用）
+    Microsoft::WRL::ComPtr<ID3D12Resource> directDiffuse;  // 指向本帧最终输出槽 diDiffHistory[directOutSlot]
+    Microsoft::WRL::ComPtr<ID3D12Resource> directSpecular; // 指向本帧最终输出槽 diSpecHistory[directOutSlot]
+    Microsoft::WRL::ComPtr<ID3D12Resource> diHalfDiff;     // 半宽紧凑棋盘格漫反射缓冲 (位于 transientHalfSlotA)
+    Microsoft::WRL::ComPtr<ID3D12Resource> diHalfSpec;     // 半宽紧凑棋盘格高光缓冲 (位于 transientHalfSlotB)
     std::shared_ptr<D3D12DescriptorRange> directGraphicsSrvs;
     Microsoft::WRL::ComPtr<ID3D12Resource> diReservoir;
     Microsoft::WRL::ComPtr<ID3D12Resource> diReservoirTemp;
@@ -136,12 +141,14 @@ struct D3D12RayTracingFrame
     bool aoValid = false;
     bool shadowsValid = false;
     bool restirDiValid = false;
+    bool restirDiHistoryValid = false;
     bool transparentReflectionsValid = false;
     bool allShadowCastersTraced = false;
     bool indirectValid = false;
     bool reflectionsValid = false;
     bool giValid = false;
     UINT slotIndex = 0;
+    UINT directOutSlot = 0;
     UINT instanceCount = 0;
     UINT uniqueMeshCount = 0;
     flare::rhi::RayTracingStatistics statistics;

@@ -54,8 +54,8 @@ bool CreateTarget(D3D12Presentation& p,ID3D12Device& device,UINT width,UINT heig
     candidate->allocatedBytes+=normalAllocation->bytes;
     if(material)
     {
-        description.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
-        clear={};clear.Format=description.Format;clear.Color[3]=-1;
+        description.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
+        clear={};clear.Format=description.Format;
         if(!CheckGraphicsResult(p.memory->Create(description,D3D12_RESOURCE_STATE_COMMON,&clear,candidate->material,"DepthNormals.Material"),text,"D3D12.PostTargetsFailed"))return false;
         const auto allocation=p.memory->Allocation(*candidate->material.Get());if(!allocation)return false;
         candidate->allocatedBytes+=allocation->bytes;
@@ -78,7 +78,7 @@ bool CreateTarget(D3D12Presentation& p,ID3D12Device& device,UINT width,UINT heig
     device.CreateShaderResourceView(candidate->velocity.Get(),&view,candidate->velocityView->Cpu(0));
     if(material)
     {
-        device.CreateRenderTargetView(candidate->material.Get(),nullptr,candidate->rtv->Cpu(1));view.Format=DXGI_FORMAT_R16G16B16A16_FLOAT;
+        device.CreateRenderTargetView(candidate->material.Get(),nullptr,candidate->rtv->Cpu(1));view.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
         device.CreateShaderResourceView(candidate->material.Get(),&view,candidate->views->Cpu(2));
         device.CreateRenderTargetView(candidate->velocity.Get(),nullptr,candidate->rtv->Cpu(2));
     }
@@ -173,10 +173,10 @@ bool D3D12DepthNormals::Prepare(D3D12Presentation& p,D3D12FrameContext& frame,co
                 };
                 Microsoft::WRL::ComPtr<ID3DBlob> motionVsBlob,motionPsBlob;
                 if(!loadMotionBlob(flare::Sha256(baseMotionKey+":vs-motion:v1"),"VSMotion","vs_5_1",motionVsBlob))return false;
-                if(!loadMotionBlob(flare::Sha256(baseMotionKey+(material?":ps-indoor-motion:v1":":ps-motion:v1")),
+                if(!loadMotionBlob(flare::Sha256(baseMotionKey+(material?":ps-indoor-motion:v2":":ps-motion:v1")),
                     material?"PSIndoorMotion":"PSMotion","ps_5_1",motionPsBlob))return false;
 
-                const auto key=flare::Sha256(prepared.key+":"+baseMotionKey+(material?":indoor-motion:v3":":geometry-motion:v3"));
+                const auto key=flare::Sha256(prepared.key+":"+baseMotionKey+(material?":indoor-motion:v4":":geometry-motion:v3"));
                 auto found=pipelines_.find(key);std::shared_ptr<const D3D12DepthNormalPipeline> pair=found==pipelines_.end()?nullptr:found->second.lock();
                 if(!pair)
                 {
@@ -193,7 +193,7 @@ bool D3D12DepthNormals::Prepare(D3D12Presentation& p,D3D12FrameContext& frame,co
                     {
                         description.NumRenderTargets=3;
                         description.RTVFormats[0]=DXGI_FORMAT_R16G16_FLOAT;
-                        description.RTVFormats[1]=DXGI_FORMAT_R16G16B16A16_FLOAT;
+                        description.RTVFormats[1]=DXGI_FORMAT_R8G8B8A8_UNORM;
                         description.RTVFormats[2]=DXGI_FORMAT_R16G16_FLOAT;
                         description.BlendState.RenderTarget[1]=description.BlendState.RenderTarget[0];
                         description.BlendState.RenderTarget[1].RenderTargetWriteMask=D3D12_COLOR_WRITE_ENABLE_ALL;
@@ -263,7 +263,7 @@ bool D3D12DepthNormals::Prepare(D3D12Presentation& p,D3D12FrameContext& frame,co
                     if(normalBc5)defines.push_back({"SE_NORMAL_BC5","1"});
                     defines.push_back({nullptr,nullptr});
 
-                    const std::string psKey=flare::Sha256(prepared.program->bytecodeKey+":trans-ps-packed:v2");
+                    const std::string psKey=flare::Sha256(prepared.program->bytecodeKey+":trans-ps-packed:v3");
                     Microsoft::WRL::ComPtr<ID3DBlob> psBlob;
                     if(auto it=userPixels_.find(psKey);it!=userPixels_.end())psBlob=it->second;
                     else
@@ -321,7 +321,7 @@ bool D3D12DepthNormals::Record(D3D12Presentation& p,D3D12FrameContext& frame,con
     if(target.material)
     {
         if(!CheckGraphicsResult(states.Use(commands,*target.material.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,"DepthNormals.Material"),text,"D3D12.StateTrackingFailed"))return false;
-        const float invalidMaterial[4]{0,0,0,-1};commands.ClearRenderTargetView(target.rtv->Cpu(1),invalidMaterial,0,nullptr);
+        const float invalidMaterial[4]{0,0,0,0};commands.ClearRenderTargetView(target.rtv->Cpu(1),invalidMaterial,0,nullptr);
         commands.ClearRenderTargetView(target.rtv->Cpu(2),invalidNormal,0,nullptr);
     }
     else
